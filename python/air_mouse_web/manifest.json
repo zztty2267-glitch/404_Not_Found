@@ -1,0 +1,10 @@
+{
+  "name": "ConvenientBox 空中飞鼠",
+  "short_name": "空中飞鼠",
+  "description": "ConvenientBox 手机激光笔空中飞鼠与无线中文键盘",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#07090d",
+  "theme_color": "#07090d"
+}

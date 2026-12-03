@@ -1,0 +1,316 @@
+"""局域网 IP 探测与本地 Root CA + 动态 SAN 叶证书自动签发模块。
+
+专用于解锁 iOS Safari 在局域网下的 HTTPS Secure Context（DeviceMotion 陀螺仪权限），
+首次安装信任 Root CA 后，即便 PC 更换局域网 IP 也会由同一 Root CA 自动无感重签叶证书。
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+import ipaddress
+import json
+from pathlib import Path
+import socket
+import ssl
+from typing import Iterable
+
+
+@dataclass
+class CertBundle:
+    """本地 TLS 证书路径集合。"""
+
+    ca_cert_pem: Path
+    ca_cert_der: Path
+    server_cert_pem: Path
+    server_key_pem: Path
+    san_ips: list[str]
+
+    def build_ssl_context(self) -> ssl.SSLContext:
+        """构建服务端 SSLContext。"""
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(
+            certfile=str(self.server_cert_pem),
+            keyfile=str(self.server_key_pem),
+        )
+        return ctx
+
+
+def _is_valid_lan_ipv4(ip_str: str) -> bool:
+    """筛选适合局域网手机连接的私有 IPv4（排除回环、APIPA 与常见代理网段）。"""
+    try:
+        addr = ipaddress.IPv4Address(ip_str)
+    except ipaddress.AddressValueError:
+        return False
+    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+        return False
+    # 排除 Clash/Mihomo 等常见 Tun 虚拟网卡保留段 198.18.0.0/15
+    if addr in ipaddress.IPv4Network("198.18.0.0/15"):
+        return False
+    return addr.is_private
+
+
+def detect_lan_ips() -> tuple[str, list[str]]:
+    """探测本机主局域网 IPv4 及全部可用私网 IPv4 列表。"""
+    primary_ip = ""
+    for probe_target in (("223.5.5.5", 80), ("8.8.8.8", 80), ("192.168.1.1", 80)):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.connect(probe_target)
+            cand = sock.getsockname()[0]
+            if _is_valid_lan_ipv4(cand):
+                primary_ip = cand
+                break
+        except OSError:
+            pass
+        finally:
+            sock.close()
+
+    collected: list[str] = []
+    if primary_ip:
+        collected.append(primary_ip)
+
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            ip_str = str(info[4][0])
+            if _is_valid_lan_ipv4(ip_str) and ip_str not in collected:
+                collected.append(ip_str)
+    except OSError:
+        pass
+
+    if not collected:
+        collected.append("127.0.0.1")
+    return (primary_ip or collected[0], collected)
+
+
+def _load_cryptography():
+    """按需导入 cryptography，未安装时返回 None。"""
+    try:
+        from cryptography import x509
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import rsa
+        from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+        return x509, hashes, serialization, rsa, ExtendedKeyUsageOID, NameOID
+    except ImportError:
+        return None
+
+
+def _can_reuse_certs(
+    ca_cert_pem: Path,
+    ca_key_pem: Path,
+    ca_cert_der: Path,
+    server_cert_pem: Path,
+    server_key_pem: Path,
+    san_meta_path: Path,
+    required_ips: list[str],
+    x509_mod,
+) -> bool:
+    """检查已有 Root CA 与叶证书是否覆盖全部目标 IP 且距过期 >30 天。"""
+    paths = (ca_cert_pem, ca_key_pem, ca_cert_der, server_cert_pem, server_key_pem, san_meta_path)
+    if not all(p.is_file() for p in paths):
+        return False
+    try:
+        meta = json.loads(san_meta_path.read_text(encoding="utf-8"))
+        recorded_ips = set(str(x) for x in meta.get("ips", []))
+        if not set(required_ips).issubset(recorded_ips):
+            return False
+        cert = x509_mod.load_pem_x509_certificate(server_cert_pem.read_bytes())
+        ca_cert = x509_mod.load_pem_x509_certificate(ca_cert_pem.read_bytes())
+        now = datetime.now(timezone.utc)
+        if cert.not_valid_after_utc <= now + timedelta(days=30):
+            return False
+        if ca_cert.not_valid_after_utc <= now + timedelta(days=60):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def ensure_local_certs(
+    cert_dir: Path,
+    lan_ips: Iterable[str] | None = None,
+) -> CertBundle | None:
+    """确保指定目录下存在覆盖当前局域网 IP 的本地 Root CA 与 SAN 叶证书。"""
+    crypto = _load_cryptography()
+    if crypto is None:
+        return None
+    x509, hashes, serialization, rsa, ExtendedKeyUsageOID, NameOID = crypto
+
+    if lan_ips is None:
+        _, resolved_ips = detect_lan_ips()
+    else:
+        resolved_ips = []
+        for item in lan_ips:
+            s = str(item).strip()
+            if s and s not in resolved_ips:
+                resolved_ips.append(s)
+        if not resolved_ips:
+            resolved_ips = ["127.0.0.1"]
+
+    if "127.0.0.1" not in resolved_ips:
+        resolved_ips.append("127.0.0.1")
+
+    cert_dir = Path(cert_dir)
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    ca_cert_pem = cert_dir / "ca_cert.pem"
+    ca_key_pem = cert_dir / "ca_key.pem"
+    ca_cert_der = cert_dir / "ca_cert.crt"
+    server_cert_pem = cert_dir / "server_cert.pem"
+    server_key_pem = cert_dir / "server_key.pem"
+    san_meta_path = cert_dir / "san_ips.json"
+
+    if _can_reuse_certs(
+        ca_cert_pem,
+        ca_key_pem,
+        ca_cert_der,
+        server_cert_pem,
+        server_key_pem,
+        san_meta_path,
+        resolved_ips,
+        x509,
+    ):
+        return CertBundle(
+            ca_cert_pem=ca_cert_pem,
+            ca_cert_der=ca_cert_der,
+            server_cert_pem=server_cert_pem,
+            server_key_pem=server_key_pem,
+            san_ips=resolved_ips,
+        )
+
+    now = datetime.now(timezone.utc)
+    # 1. 加载或生成 10 年有效期的本地 Root CA（保持同一 CA 避免 iPhone 重复安装）
+    ca_cert = None
+    ca_key = None
+    if ca_cert_pem.is_file() and ca_key_pem.is_file() and ca_cert_der.is_file():
+        try:
+            loaded_ca = x509.load_pem_x509_certificate(ca_cert_pem.read_bytes())
+            if loaded_ca.not_valid_after_utc > now + timedelta(days=60):
+                ca_cert = loaded_ca
+                ca_key = serialization.load_pem_private_key(
+                    ca_key_pem.read_bytes(), password=None
+                )
+        except Exception:
+            ca_cert = None
+            ca_key = None
+
+    if ca_cert is None or ca_key is None:
+        ca_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        ca_subject = x509.Name(
+            [
+                x509.NameAttribute(NameOID.COUNTRY_NAME, "CN"),
+                x509.NameAttribute(NameOID.ORGANIZATION_NAME, "ConvenientBox"),
+                x509.NameAttribute(NameOID.COMMON_NAME, "ConvenientBox AirMouse Local CA"),
+            ]
+        )
+        ca_cert = (
+            x509.CertificateBuilder()
+            .subject_name(ca_subject)
+            .issuer_name(ca_subject)
+            .public_key(ca_key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(days=3650))
+            .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+            .add_extension(
+                x509.KeyUsage(
+                    digital_signature=True,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+            .add_extension(
+                x509.SubjectKeyIdentifier.from_public_key(ca_key.public_key()),
+                critical=False,
+            )
+            .sign(ca_key, hashes.SHA256())
+        )
+        ca_key_pem.write_bytes(
+            ca_key.private_bytes(
+                encoding=serialization.Encoding.PEM,
+                format=serialization.PrivateFormat.PKCS8,
+                encryption_algorithm=serialization.NoEncryption(),
+            )
+        )
+        ca_cert_pem.write_bytes(ca_cert.public_bytes(serialization.Encoding.PEM))
+        ca_cert_der.write_bytes(ca_cert.public_bytes(serialization.Encoding.DER))
+
+    # 2. 用该 Root CA 签发 365 天叶证书（符合 iOS 13+ <=825 天及 SAN IP 要求）
+    server_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    server_subject = x509.Name(
+        [
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "ConvenientBox"),
+            x509.NameAttribute(NameOID.COMMON_NAME, resolved_ips[0]),
+        ]
+    )
+    san_entries: list[x509.GeneralName] = [x509.DNSName("localhost")]
+    for ip_str in resolved_ips:
+        try:
+            san_entries.append(x509.IPAddress(ipaddress.ip_address(ip_str)))
+        except ValueError:
+            san_entries.append(x509.DNSName(ip_str))
+
+    server_cert = (
+        x509.CertificateBuilder()
+        .subject_name(server_subject)
+        .issuer_name(ca_cert.subject)
+        .public_key(server_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=365))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=True,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=False,
+                crl_sign=False,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .add_extension(
+            x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]),
+            critical=False,
+        )
+        .add_extension(x509.SubjectAlternativeName(san_entries), critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(ca_key.public_key()),
+            critical=False,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+
+    server_key_pem.write_bytes(
+        server_key.private_bytes(
+            encoding=serialization.Encoding.PEM,
+            format=serialization.PrivateFormat.PKCS8,
+            encryption_algorithm=serialization.NoEncryption(),
+        )
+    )
+    server_cert_pem.write_bytes(server_cert.public_bytes(serialization.Encoding.PEM))
+    san_meta_path.write_text(
+        json.dumps({"ips": resolved_ips}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    return CertBundle(
+        ca_cert_pem=ca_cert_pem,
+        ca_cert_der=ca_cert_der,
+        server_cert_pem=server_cert_pem,
+        server_key_pem=server_key_pem,
+        san_ips=resolved_ips,
+    )

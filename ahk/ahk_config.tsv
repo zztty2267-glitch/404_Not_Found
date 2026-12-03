@@ -1,0 +1,5 @@
+capslock_short_press	Esc
+toolbox_hotkey	^!b
+quick_capture_hotkey	^!n
+clipboard_paste_hotkey	^+v
+always_on_top_hotkey	^!t

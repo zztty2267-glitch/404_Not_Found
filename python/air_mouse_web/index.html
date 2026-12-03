@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#07090d" />
+  <title>ConvenientBox 空中飞鼠</title>
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- 顶部状态与模式切换栏 -->
+    <header class="topbar">
+      <div class="status-pill">
+        <span class="dot" id="conn-dot"></span>
+        <span id="conn-label">连接中...</span>
+      </div>
+      <div class="top-actions">
+        <button class="chip-btn primary" id="btn-gyro" type="button">开启陀螺仪</button>
+        <button class="chip-btn" id="btn-clutch-mode" type="button">离合模式</button>
+        <button class="chip-btn" id="btn-recenter" type="button">归中</button>
+        <button class="chip-btn" id="btn-settings" type="button">设置</button>
+      </div>
+    </header>
+
+    <!-- iPhone 首次 HTTPS 证书引导卡（仅在 HTTP 非安全上下文或 /setup 时显示） -->
+    <section class="setup-banner" id="setup-banner" hidden>
+      <div class="setup-title">iPhone 启用 60Hz 陀螺仪激光笔（首次 30 秒配置）</div>
+      <ol class="setup-steps">
+        <li>点击下方「下载本地证书」，按提示允许并前往 iPhone「设置 → 已下载描述文件」安装。</li>
+        <li>打开「设置 → 通用 → 关于本机 → 证书信任设置」，开启 <strong>ConvenientBox AirMouse Local CA</strong> 完全信任。</li>
+        <li>点下方「进入 HTTPS 飞鼠」，再点浏览器分享按钮「添加到主屏幕」即可像独立 App 使用。</li>
+      </ol>
+      <div class="setup-actions">
+        <a class="chip-btn primary" id="btn-download-ca" href="/ca.crt">1. 下载本地证书</a>
+        <a class="chip-btn" id="btn-go-https" href="#">2. 进入 HTTPS 飞鼠</a>
+        <button class="chip-btn" id="btn-dismiss-setup" type="button">暂不装，先用触控板</button>
+      </div>
+    </section>
+
+    <!-- 中文 / 语音输入行 -->
+    <div class="input-row">
+      <input
+        id="ime-input"
+        class="ime-input"
+        type="text"
+        placeholder="点此打字或语音输入中文，自动/一键上屏..."
+        autocomplete="off"
+        autocorrect="off"
+        spellcheck="false"
+      />
+      <button class="send-btn" id="btn-send-mode" type="button" title="切换实时上屏或整句发送">实时</button>
+      <button class="send-btn" id="btn-send-text" type="button">发送</button>
+    </div>
+
+    <!-- 横向常用 PC 快捷键栏 -->
+    <div class="quick-keys" id="quick-keys">
+      <button class="qk-btn" data-combo="backspace" type="button">⌫ 退格</button>
+      <button class="qk-btn" data-combo="enter" type="button">↵ 回车</button>
+      <button class="qk-btn" data-combo="esc" type="button">Esc</button>
+      <button class="qk-btn" data-combo="ctrl+c" type="button">复制</button>
+      <button class="qk-btn" data-combo="ctrl+v" type="button">粘贴</button>
+      <button class="qk-btn" data-combo="ctrl+z" type="button">撤销</button>
+      <button class="qk-btn" data-combo="alt+tab" type="button">切窗</button>
+      <button class="qk-btn" data-combo="win+d" type="button">桌面</button>
+      <button class="qk-btn" data-combo="vol_down" type="button">音量-</button>
+      <button class="qk-btn" data-combo="vol_up" type="button">音量+</button>
+      <button class="qk-btn" data-combo="media_play" type="button">播放/停</button>
+    </div>
+
+    <!-- 折叠设置面板 -->
+    <section class="drawer" id="settings-drawer" hidden>
+      <div class="setting-row">
+        <span>飞鼠灵敏度</span>
+        <input id="range-sens" type="range" min="400" max="2000" step="50" value="950" />
+        <span id="val-sens">950</span>
+      </div>
+      <div class="setting-row">
+        <span>触控板灵敏度</span>
+        <input id="range-touch" type="range" min="0.5" max="3.5" step="0.1" value="1.4" />
+        <span id="val-touch">1.4</span>
+      </div>
+      <div class="setting-row">
+        <label><input id="chk-invert-x" type="checkbox" /> 反转水平方向</label>
+        <label><input id="chk-invert-y" type="checkbox" /> 反转垂直方向</label>
+      </div>
+      <div class="setting-row">
+        <button class="chip-btn" id="btn-show-setup" type="button">查看 iPhone 证书引导</button>
+        <button class="chip-btn" id="btn-close-drawer" type="button">收起设置</button>
+      </div>
+    </section>
+
+    <!-- 中部主触控/离合区 + 右侧滚轮条 -->
+    <main class="arena">
+      <div class="touch-pad" id="touch-pad">
+        <div class="pad-hint-main" id="pad-hint-main">按住此处移动手机控制指针</div>
+        <div class="pad-hint-sub" id="pad-hint-sub">
+          未开启陀螺仪时可直接当触控板滑动 · 轻点左键 · 双击屏幕归中
+        </div>
+      </div>
+      <div class="wheel-strip" id="wheel-strip">
+        <span>▲</span>
+        <span>滚<br />轮</span>
+        <span>▼</span>
+      </div>
+    </main>
+
+    <!-- 底部超大盲操鼠标左右键（支持按住拖拽） -->
+    <footer class="mouse-buttons">
+      <button class="mouse-btn" id="btn-left" type="button">
+        <span>左键</span>
+        <small>按住可拖拽</small>
+      </button>
+      <button class="mouse-btn mid-btn" id="btn-center" type="button">
+        <span>归中</span>
+      </button>
+      <button class="mouse-btn" id="btn-right" type="button">
+        <span>右键</span>
+        <small>菜单 / 返回</small>
+      </button>
+    </footer>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

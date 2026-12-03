@@ -1,0 +1,33 @@
+{
+  "quick_capture": {
+    "notes_dir": "D:/Notes/QuickCapture"
+  },
+  "proxy": {
+    "server": "127.0.0.1:7890"
+  },
+  "focus_mode": {
+    "default_minutes": 50,
+    "apps_to_launch": [
+      "notepad.exe"
+    ]
+  },
+  "notifications": {
+    "wxpusher": {
+      "enabled": false,
+      "app_token": "AT_xxx",
+      "uids": ["UID_xxx"]
+    }
+  },
+  "hotstrings": {
+    ";mail": "name@example.com",
+    ";phone": "13812345678",
+    ";addr": "北京市朝阳区示例路 1 号"
+  },
+  "ahk": {
+    "capslock_short_press": "Shift"
+  },
+  "air_mouse": {
+    "sensitivity": 950.0,
+    "enable_tls": true
+  }
+}

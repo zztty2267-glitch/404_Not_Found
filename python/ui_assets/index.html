@@ -1,0 +1,882 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ConvenientBox</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="qrc:///qtwebchannel/qwebchannel.js"></script>
+</head>
+<body>
+  <!-- 无边框窗体 8 向边缘缩放热区 -->
+  <div class="resize-handle resize-top" data-edge="top" aria-hidden="true"></div>
+  <div class="resize-handle resize-bottom" data-edge="bottom" aria-hidden="true"></div>
+  <div class="resize-handle resize-left" data-edge="left" aria-hidden="true"></div>
+  <div class="resize-handle resize-right" data-edge="right" aria-hidden="true"></div>
+  <div class="resize-handle resize-tl" data-edge="top-left" aria-hidden="true"></div>
+  <div class="resize-handle resize-tr" data-edge="top-right" aria-hidden="true"></div>
+  <div class="resize-handle resize-bl" data-edge="bottom-left" aria-hidden="true"></div>
+  <div class="resize-handle resize-br" data-edge="bottom-right" aria-hidden="true"></div>
+
+  <div class="window-frame" id="window-frame">
+    <!-- WebGL2 GPU 实时域扭曲丝绸流光背景画布（随外框物理圆角裁切） -->
+    <canvas id="aurora-canvas" class="ambient-canvas" aria-hidden="true"></canvas>
+    <!-- 顶部 14px 空白留白拖拽热区（不占用内容区垂直空间） -->
+    <div class="window-drag-strip" data-window-drag="true" aria-hidden="true"></div>
+
+    <div class="app-shell">
+    <!-- 左侧仪器风导航侧栏 -->
+    <aside class="sidebar" aria-label="主导航">
+      <div class="brand-row" data-window-drag="true">
+        <div class="brand-id">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="4" />
+              <line x1="3" y1="10" x2="21" y2="10" />
+              <rect x="9.5" y="13.5" width="5" height="3" rx="1" fill="#2563EB" stroke="none" />
+            </svg>
+          </span>
+          <span class="brand-name">ConvenientBox</span>
+        </div>
+        <button id="btn-refresh" class="icon-btn" title="刷新系统状态 (F5)" aria-label="刷新状态">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+        </button>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-label">工作台</div>
+        <nav class="nav-list" role="tablist">
+          <div class="nav-hover-pill" id="nav-hover-pill" aria-hidden="true"></div>
+          <div class="nav-active-pill" id="nav-active-pill" aria-hidden="true"></div>
+          <button class="nav-item active" data-tab="daily" role="tab" aria-selected="true">
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                <rect x="3" y="14" width="7" height="7" rx="1.5" />
+              </svg>
+            </span>
+            <span class="nav-text">日常控制</span>
+            <kbd class="keycap">1</kbd>
+          </button>
+          <button class="nav-item" data-tab="devtools" role="tab" aria-selected="false">
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="16 18 22 12 16 6" />
+                <polyline points="8 6 2 12 8 18" />
+              </svg>
+            </span>
+            <span class="nav-text">剪贴与开发</span>
+            <kbd class="keycap">2</kbd>
+          </button>
+          <button class="nav-item" data-tab="visual" role="tab" aria-selected="false">
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="3" width="18" height="18" rx="3" />
+                <circle cx="8.5" cy="8.5" r="1.5" />
+                <polyline points="21 15 16 10 5 21" />
+              </svg>
+            </span>
+            <span class="nav-text">视觉与图片</span>
+            <kbd class="keycap">3</kbd>
+          </button>
+          <button class="nav-item" data-tab="workspace" role="tab" aria-selected="false">
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+              </svg>
+            </span>
+            <span class="nav-text">情景与体检</span>
+            <kbd class="keycap">4</kbd>
+          </button>
+          <button class="nav-item" data-tab="system" role="tab" aria-selected="false">
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+                <circle cx="12" cy="12" r="3" />
+              </svg>
+            </span>
+            <span class="nav-text">系统集成</span>
+            <kbd class="keycap">5</kbd>
+          </button>
+          <button class="nav-item" data-tab="hotkeys" role="tab" aria-selected="false">
+            <span class="nav-icon" aria-hidden="true">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="2" y="6" width="20" height="12" rx="2" />
+                <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" />
+              </svg>
+            </span>
+            <span class="nav-text">热键与短语</span>
+            <kbd class="keycap">6</kbd>
+          </button>
+        </nav>
+      </div>
+
+      <div class="nav-section">
+        <div class="nav-label">服务状态</div>
+        <div class="status-list">
+          <button class="status-row" id="side-proxy-btn" title="点击快速切换系统代理">
+            <span class="status-dot" id="side-proxy-dot"></span>
+            <span class="status-name">系统代理</span>
+            <span class="status-meta mono" id="side-proxy-meta">检测中</span>
+          </button>
+          <button class="status-row" id="side-focus-btn" title="点击切换专注防休眠">
+            <span class="status-dot" id="side-focus-dot"></span>
+            <span class="status-name">专注防休眠</span>
+            <span class="status-meta mono" id="side-focus-meta">关闭</span>
+          </button>
+          <button class="status-row" id="side-clip-btn" title="点击启停剪贴板净化守护">
+            <span class="status-dot" id="side-clip-dot"></span>
+            <span class="status-name">剪贴板净化</span>
+            <span class="status-meta mono" id="side-clip-meta">未启动</span>
+          </button>
+          <button class="status-row" id="side-ss-btn" title="点击启停截图瘦身守护">
+            <span class="status-dot" id="side-ss-dot"></span>
+            <span class="status-name">截图瘦身</span>
+            <span class="status-meta mono" id="side-ss-meta">未启动</span>
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-footer">
+        <button class="sidebar-link" id="btn-open-config">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z" />
+            <polyline points="14 2 14 8 20 8" />
+          </svg>
+          <span>个人配置</span>
+        </button>
+        <button class="sidebar-link" id="btn-open-root">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+          </svg>
+          <span>脚本目录</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- 右侧主工作区 -->
+    <div class="main-column">
+      <!-- 顶部一体化 Command 随手记 + 窗口控制栏（等高对齐） -->
+      <header class="topbar" id="titlebar" data-window-drag="true">
+        <div class="command-bar" id="note-bar">
+          <span class="command-icon" aria-hidden="true">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 20h9" />
+              <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
+            </svg>
+          </span>
+          <button class="target-chip mono" id="btn-note-target" title="点击打开目标笔记文件">Inbox.md</button>
+          <span class="todo-badge" id="note-todo-badge" hidden>待办</span>
+          <input
+            type="text"
+            id="note-input"
+            class="command-input"
+            placeholder="输入灵感，/t 开头记为待办"
+            autocomplete="off"
+          />
+          <span class="inline-feedback" id="note-feedback" hidden></span>
+          <span class="shortcut-pair" aria-hidden="true">
+            <kbd class="keycap">Ctrl</kbd><kbd class="keycap">K</kbd>
+          </span>
+          <button class="btn btn-primary" id="btn-submit-note">记一笔</button>
+          <button class="btn btn-ghost icon-text-btn" id="btn-quick-popup" title="呼出独立置顶秒记浮窗">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+              <polyline points="15 3 21 3 21 9" />
+              <line x1="10" y1="14" x2="21" y2="3" />
+            </svg>
+            <span>浮窗</span>
+          </button>
+        </div>
+
+        <div class="win-controls" role="group" aria-label="窗口控制">
+          <button class="win-ctrl-btn" id="btn-win-min" title="最小化" aria-label="最小化">
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round">
+              <line x1="2.5" y1="7" x2="11.5" y2="7" />
+            </svg>
+          </button>
+          <button class="win-ctrl-btn" id="btn-win-max" title="最大化" aria-label="最大化">
+            <svg class="icon-max" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round">
+              <rect x="2.4" y="2.4" width="9.2" height="9.2" rx="2.1" />
+            </svg>
+            <svg class="icon-restore" width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round">
+              <rect x="2.2" y="4.2" width="7.4" height="7.4" rx="1.6" />
+              <path d="M4.6 4.2V3.2A1.4 1.4 0 0 1 6 1.8h4.6A1.4 1.4 0 0 1 12 3.2v4.6a1.4 1.4 0 0 1-1.4 1.4H9.6" />
+            </svg>
+          </button>
+          <button class="win-ctrl-btn win-ctrl-close" id="btn-win-close" title="关闭" aria-label="关闭">
+            <svg width="14" height="14" viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round">
+              <line x1="3.1" y1="3.1" x2="10.9" y2="10.9" />
+              <line x1="10.9" y1="3.1" x2="3.1" y2="10.9" />
+            </svg>
+          </button>
+        </div>
+      </header>
+
+      <!-- 主滚动工作台 -->
+      <main class="workspace">
+        <!-- 视图 1：日常控制 -->
+        <section id="view-daily" class="view active" role="tabpanel">
+          <div class="grid-asymmetric-top">
+            <!-- 后台智能守护 -->
+            <article class="card" data-stagger="0">
+              <div class="card-head">
+                <h2 class="card-title">后台智能守护</h2>
+                <span class="card-subtitle mono" id="watch-subtitle">转 WEBP · 原图存 _originals</span>
+              </div>
+
+              <div class="control-list">
+                <div class="control-row">
+                  <div class="row-info">
+                    <div class="row-title-wrap">
+                      <span class="status-dot" id="clip-dot"></span>
+                      <span class="row-title">剪贴板净化</span>
+                      <span class="row-state mono" id="clip-state">未启动</span>
+                    </div>
+                    <p class="row-desc">自动剥离追踪参数，单次可清洗 PDF 断行</p>
+                  </div>
+                  <div class="row-actions">
+                    <button class="btn btn-secondary" id="btn-purify-once" data-module="clipboard" title="清洗当前剪贴板中的追踪链接与 PDF 断行">净化一次</button>
+                    <button class="toggle" id="toggle-clip" role="switch" aria-checked="false" aria-label="切换剪贴板净化守护">
+                      <span class="toggle-thumb"></span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="hairline"></div>
+
+                <div class="control-row">
+                  <div class="row-info">
+                    <div class="row-title-wrap">
+                      <span class="status-dot" id="ss-dot"></span>
+                      <span class="row-title">截图自动瘦身</span>
+                      <span class="row-state mono" id="ss-state">未启动</span>
+                    </div>
+                    <button class="link-btn mono" id="btn-ss-dir" title="点击打开截图监控目录">监控目录: 正在解析</button>
+                  </div>
+                  <div class="row-actions">
+                    <button class="btn btn-secondary" id="btn-ss-preview" data-module="screenshots" title="仅扫描估算压缩空间，不改动原图">预览</button>
+                    <button class="btn btn-secondary" id="btn-ss-batch" data-module="screenshots" title="扫描确认后批量压缩截图">批处理</button>
+                    <button class="toggle" id="toggle-ss" role="switch" aria-checked="false" aria-label="切换截图瘦身守护">
+                      <span class="toggle-thumb"></span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="hairline"></div>
+
+                <div class="control-row">
+                  <div class="row-info">
+                    <div class="row-title-wrap">
+                      <span class="status-dot" id="am-dot"></span>
+                      <span class="row-title">手机空中飞鼠</span>
+                      <span class="row-state mono" id="am-state">未启动</span>
+                    </div>
+                    <p class="row-desc">手机激光笔飞鼠与无线中文输入</p>
+                  </div>
+                  <div class="row-actions">
+                    <button class="btn btn-secondary" id="btn-am-qr" title="启动或查看手机扫码配对二维码">扫码</button>
+                    <button class="toggle" id="toggle-am" role="switch" aria-checked="false" aria-label="切换手机空中飞鼠服务">
+                      <span class="toggle-thumb"></span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </article>
+
+            <!-- 网络与系统控制 -->
+            <article class="card" data-stagger="1">
+              <div class="card-head">
+                <h2 class="card-title">网络与专注</h2>
+                <span class="card-subtitle">即时生效 · 0 为常驻</span>
+              </div>
+
+              <div class="control-list">
+                <div class="control-row">
+                  <div class="row-info">
+                    <div class="row-title-wrap">
+                      <span class="status-dot" id="proxy-dot"></span>
+                      <span class="row-title">系统代理</span>
+                    </div>
+                    <p class="row-desc mono" id="proxy-desc">正在检测代理地址</p>
+                  </div>
+                  <div class="row-actions">
+                    <button class="toggle" id="toggle-proxy" data-module="proxy" role="switch" aria-checked="false" aria-label="切换系统代理">
+                      <span class="toggle-thumb"></span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="hairline"></div>
+
+                <div class="control-row">
+                  <div class="row-info">
+                    <div class="row-title-wrap">
+                      <span class="status-dot" id="focus-dot"></span>
+                      <span class="row-title">防休眠</span>
+                    </div>
+                    <p class="row-desc mono" id="focus-desc">未开启</p>
+                  </div>
+                  <div class="row-actions">
+                    <div class="unit-input-wrap" id="focus-min-wrap">
+                      <input type="text" id="focus-min-input" class="unit-input mono" value="45" maxlength="4" aria-label="专注分钟数" />
+                      <span class="unit-suffix">分</span>
+                    </div>
+                    <button class="toggle" id="toggle-focus" data-module="focus" role="switch" aria-checked="false" aria-label="切换专注防休眠">
+                      <span class="toggle-thumb"></span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="hairline"></div>
+
+                <div class="control-row">
+                  <div class="row-info">
+                    <div class="row-title-wrap">
+                      <span class="status-dot" id="ahk-dot"></span>
+                      <span class="row-title">桌面热键 AHK</span>
+                    </div>
+                    <p class="row-desc" id="ahk-desc">正在检测运行环境</p>
+                  </div>
+                  <div class="row-actions">
+                    <button class="btn btn-secondary" id="btn-ahk">启动</button>
+                  </div>
+                </div>
+              </div>
+            </article>
+          </div>
+
+          <div class="grid-asymmetric-bottom">
+            <!-- 下载目录整理 -->
+            <article class="card" data-stagger="2">
+              <div class="card-head">
+                <h2 class="card-title">下载目录整理</h2>
+                <span class="card-subtitle">执行前先预览确认</span>
+              </div>
+
+              <div class="control-list">
+                <div class="control-row">
+                  <div class="row-info">
+                    <div class="row-title-wrap">
+                      <span class="row-title">自动分类归档</span>
+                    </div>
+                    <p class="row-desc" id="downloads-desc">按类型归档，超过 30 天安装包安全移入回收站</p>
+                  </div>
+                  <div class="row-actions">
+                    <button class="btn btn-secondary" id="btn-dl-dry" data-module="downloads" title="仅模拟分拣清单，不移动真实文件">演练</button>
+                    <button class="btn btn-secondary" id="btn-dl-run" data-module="downloads" title="扫描确认后将下载文件归类">整理</button>
+                  </div>
+                </div>
+
+                <div class="hairline"></div>
+
+                <div class="control-row">
+                  <div class="row-info">
+                    <div class="row-title-wrap">
+                      <span class="status-dot" id="task-dot"></span>
+                      <span class="row-title">每日 12:30 定时整理</span>
+                      <span class="row-state mono" id="task-state">检测中</span>
+                    </div>
+                  </div>
+                  <div class="row-actions">
+                    <button class="toggle" id="toggle-task" data-module="task" role="switch" aria-checked="false" aria-label="切换每日定时下载整理">
+                      <span class="toggle-thumb"></span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </article>
+
+            <!-- 端口占用排查 -->
+            <article class="card" data-stagger="3">
+              <div class="card-head">
+                <h2 class="card-title">端口占用排查</h2>
+                <span class="card-subtitle">保护系统核心进程</span>
+              </div>
+
+              <div class="port-toolbar">
+                <label class="field-label" for="port-input">端口号</label>
+                <input
+                  type="text"
+                  id="port-input"
+                  class="text-input mono port-input"
+                  placeholder="8080"
+                  maxlength="5"
+                  autocomplete="off"
+                />
+                <div class="row-actions">
+                  <button class="btn btn-secondary" id="btn-port-inspect" data-module="port">查询</button>
+                  <button class="btn btn-danger" id="btn-port-kill" data-module="port" title="查明进程并确认后结束端口占用">终止</button>
+                </div>
+              </div>
+              <p class="row-desc port-hint" id="port-hint">输入端口按 Enter 查询详情，终止前将二次确认</p>
+            </article>
+          </div>
+        </section>
+
+        <!-- 视图 2：剪贴板历史 & 开发者微工具盒 -->
+        <section id="view-devtools" class="view" role="tabpanel" hidden>
+          <article class="card card-clip-history" data-stagger="0">
+            <div class="card-head">
+              <div class="card-head-left">
+                <h2 class="card-title">剪贴板历史抽屉</h2>
+                <span class="card-subtitle mono" id="clip-history-count">0 条记录</span>
+              </div>
+              <div class="row-actions">
+                <input
+                  type="text"
+                  id="clip-search-input"
+                  class="text-input search-input"
+                  placeholder="搜索历史文本/链接..."
+                  autocomplete="off"
+                />
+                <button class="btn btn-secondary btn-sm" id="btn-clip-pinned-only" aria-pressed="false">仅看收藏</button>
+                <button class="btn btn-ghost btn-sm" id="btn-clip-clear-unpinned" title="保留已置顶收藏，清理其余历史">清空普通</button>
+              </div>
+            </div>
+            <div class="clip-history-list" id="clip-history-list"></div>
+          </article>
+
+          <article class="card card-dev-toolkit" data-stagger="1">
+            <div class="card-head">
+              <div class="card-head-left">
+                <h2 class="card-title">开发者编解码与格式化工具盒</h2>
+                <span class="card-subtitle mono" id="dev-meta">纯本地离线执行</span>
+              </div>
+              <div class="seg-group" id="dev-mode-tabs" role="tablist">
+                <button class="seg-btn active" data-dev-tab="json">JSON</button>
+                <button class="seg-btn" data-dev-tab="base64">Base64</button>
+                <button class="seg-btn" data-dev-tab="url">URL</button>
+                <button class="seg-btn" data-dev-tab="timestamp">时间戳</button>
+                <button class="seg-btn" data-dev-tab="regex">正则</button>
+                <button class="seg-btn" data-dev-tab="hash">Hash</button>
+              </div>
+            </div>
+
+            <div class="dev-regex-bar" id="dev-regex-bar" hidden>
+              <input type="text" id="dev-regex-pattern" class="text-input mono dev-regex-input" placeholder="输入正则表达式，例如：\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\b" autocomplete="off" />
+              <label class="mini-check"><input type="checkbox" id="dev-regex-icase" checked /> 忽略大小写</label>
+              <label class="mini-check"><input type="checkbox" id="dev-regex-multiline" checked /> 多行 ^/$</label>
+            </div>
+
+            <div class="dev-io-grid">
+              <textarea id="dev-input" class="code-area mono" placeholder="粘贴或输入待处理文本、JSON、时间戳（留空查当前时间）..."></textarea>
+              <textarea id="dev-output" class="code-area mono" readonly placeholder="转换结果将实时显示在这里..."></textarea>
+            </div>
+
+            <div class="dev-toolbar">
+              <div class="row-actions">
+                <button class="btn btn-ghost btn-sm" id="btn-dev-from-clip">从剪贴板读入</button>
+              </div>
+              <div class="row-actions">
+                <button class="btn btn-primary btn-sm" id="btn-dev-run-primary">格式化</button>
+                <button class="btn btn-secondary btn-sm" id="btn-dev-run-secondary">压缩</button>
+                <button class="btn btn-secondary btn-sm" id="btn-dev-copy">复制结果</button>
+              </div>
+            </div>
+          </article>
+        </section>
+
+        <!-- 视图 3：视觉效率 & 本地图片百宝箱 -->
+        <section id="view-visual" class="view" role="tabpanel" hidden>
+          <div class="grid-visual-top">
+            <!-- 屏幕取色器 & 历史色卡 -->
+            <article class="card" data-stagger="0">
+              <div class="card-head">
+                <h2 class="card-title">屏幕取色器放大镜</h2>
+                <span class="inline-feedback" id="color-feedback" hidden></span>
+              </div>
+              <div class="picker-hero">
+                <button class="btn btn-primary" id="btn-launch-picker">吸管取色</button>
+                <div class="color-swatch-lg" id="color-preview-swatch" style="background: #3B82F6;"></div>
+                <div class="color-formats-grid">
+                  <button class="color-fmt-chip mono" data-copy-color="hex" id="color-hex-val">#3B82F6</button>
+                  <button class="color-fmt-chip mono" data-copy-color="rgb" id="color-rgb-val">rgb(59, 130, 246)</button>
+                  <button class="color-fmt-chip mono" data-copy-color="hsl" id="color-hsl-val">hsl(217, 91%, 60%)</button>
+                  <button class="color-fmt-chip mono" data-copy-color="rgba" id="color-rgba-val">rgba(59, 130, 246, 1)</button>
+                </div>
+              </div>
+              <div class="sub-label">最近取色色卡（点击复制 · 右键移除）</div>
+              <div class="color-history-grid" id="color-history-grid"></div>
+            </article>
+
+            <!-- 离线屏幕 OCR 提字 -->
+            <article class="card" data-stagger="1">
+              <div class="card-head">
+                <h2 class="card-title">离线屏幕 OCR 提字</h2>
+                <span class="card-subtitle mono" id="ocr-meta">Windows WinRT 离线引擎</span>
+              </div>
+              <div class="ocr-actions-bar">
+                <button class="btn btn-primary btn-sm" id="btn-ocr-screen" data-module="ocr">框选屏幕提字</button>
+                <button class="btn btn-secondary btn-sm" id="btn-ocr-clip" data-module="ocr">识别剪贴板图片</button>
+                <button class="btn btn-secondary btn-sm" id="btn-ocr-file" data-module="ocr">选图</button>
+                <select id="ocr-lang-select" class="select-input">
+                  <option value="zh-Hans-CN">中英混排</option>
+                  <option value="en-US">纯英文</option>
+                </select>
+              </div>
+              <textarea id="ocr-result-text" class="code-area ocr-area" placeholder="框选屏幕文字或识别截图后，提取文本将展示于此..."></textarea>
+              <div class="ocr-footer">
+                <button class="btn btn-secondary btn-sm" id="btn-ocr-copy">复制结果</button>
+                <button class="btn btn-ghost btn-sm" id="btn-ocr-to-note">填入随手记</button>
+              </div>
+            </article>
+          </div>
+
+          <!-- 本地图片百宝箱 -->
+          <article class="card card-image-studio" data-stagger="2">
+            <div class="card-head">
+              <div class="card-head-left">
+                <h2 class="card-title">本地图片百宝箱</h2>
+                <span class="card-subtitle mono" id="studio-selected-summary">尚未选择图片（输出至旁侧 _studio_out，绝不覆写原图）</span>
+              </div>
+              <div class="row-actions">
+                <button class="btn btn-secondary btn-sm" id="btn-studio-files">添加图片</button>
+                <button class="btn btn-secondary btn-sm" id="btn-studio-folder">选择文件夹</button>
+              </div>
+            </div>
+            <div class="studio-controls-row">
+              <div class="studio-field">
+                <span class="field-label">目标格式</span>
+                <select id="studio-format" class="select-input">
+                  <option value="webp">WEBP (高压缩)</option>
+                  <option value="jpg">JPG (通用)</option>
+                  <option value="png">PNG (无损透明)</option>
+                  <option value="ico">ICO (应用图标)</option>
+                </select>
+              </div>
+              <div class="studio-field">
+                <span class="field-label">最大宽(px)</span>
+                <input type="text" id="studio-max-width" class="text-input mono studio-num-input" value="0" title="0 表示保持原尺寸" />
+              </div>
+              <div class="studio-field">
+                <span class="field-label">压缩质量</span>
+                <input type="text" id="studio-quality" class="text-input mono studio-num-input" value="88" />
+              </div>
+              <label class="mini-check">
+                <input type="checkbox" id="toggle-studio-exif" checked />
+                <span>剥离 EXIF 隐私信息</span>
+              </label>
+              <div class="row-actions studio-run-group">
+                <button class="btn btn-primary" id="btn-studio-run" data-module="studio">开始批量处理</button>
+                <button class="btn btn-ghost btn-sm" id="btn-studio-open-out" hidden>打开输出目录</button>
+              </div>
+            </div>
+            <p class="row-desc" id="studio-result-meta">支持单次批量格式互转、按宽度等比缩放、ICO 多尺寸图标生成与抹除拍摄位置等 EXIF 元数据。</p>
+          </article>
+        </section>
+
+        <!-- 视图 4：一键情景工作区 & 系统资源体检仪 -->
+        <section id="view-workspace" class="view" role="tabpanel" hidden>
+          <article class="card card-profiles" data-stagger="0">
+            <div class="card-head">
+              <div class="card-head-left">
+                <h2 class="card-title">一键情景工作区</h2>
+                <span class="inline-feedback" id="workflow-feedback" hidden></span>
+              </div>
+              <button class="btn btn-secondary btn-sm" id="btn-new-profile-toggle">新建情景</button>
+            </div>
+
+            <div class="profile-editor-panel" id="profile-editor-panel" hidden>
+              <input type="hidden" id="prof-id" />
+              <div class="profile-form-grid">
+                <input type="text" id="prof-name" class="text-input" placeholder="情景名称（如：深夜开发）" />
+                <input type="text" id="prof-desc" class="text-input" placeholder="简短描述（可选）" />
+                <select id="prof-proxy" class="select-input">
+                  <option value="keep">代理：保持不变</option>
+                  <option value="on">代理：一键开启</option>
+                  <option value="off">代理：切回直连</option>
+                </select>
+                <input type="text" id="prof-focus" class="text-input mono" value="0" placeholder="防休眠分钟(-1关/0不变)" title="-1关闭防休眠，0保持现状，正数开启对应分钟" />
+                <select id="prof-clip" class="select-input">
+                  <option value="keep">剪贴板守护：不变</option>
+                  <option value="on">剪贴板守护：启动</option>
+                  <option value="off">剪贴板守护：停止</option>
+                </select>
+                <select id="prof-ss" class="select-input">
+                  <option value="keep">截图瘦身：不变</option>
+                  <option value="on">截图瘦身：启动</option>
+                  <option value="off">截图瘦身：停止</option>
+                </select>
+              </div>
+              <div class="profile-editor-bottom">
+                <input type="text" id="prof-targets" class="text-input mono profile-targets-input" placeholder="可选启动网址或本地存在路径（多个用换行或在配置里编辑），如：https://github.com" />
+                <button class="btn btn-primary btn-sm" id="btn-prof-save">保存情景</button>
+                <button class="btn btn-ghost btn-sm" id="btn-prof-cancel">取消</button>
+              </div>
+            </div>
+
+            <div class="profiles-grid" id="workflow-profiles-grid"></div>
+          </article>
+
+          <div class="grid-workspace-bottom">
+            <article class="card" data-stagger="1">
+              <div class="card-head">
+                <h2 class="card-title">系统资源实时遥测</h2>
+                <button class="btn btn-ghost btn-sm" id="btn-metrics-refresh">立即采样</button>
+              </div>
+              <div class="metrics-kpi-grid">
+                <div class="metric-box">
+                  <div class="metric-label-row">
+                    <span>CPU 占用</span>
+                    <span class="mono" id="metrics-cpu-val">--%</span>
+                  </div>
+                  <div class="meter-track"><div class="meter-fill" id="metrics-cpu-bar" style="width: 0%"></div></div>
+                </div>
+                <div class="metric-box">
+                  <div class="metric-label-row">
+                    <span>内存占用</span>
+                    <span class="mono" id="metrics-mem-val">-- / -- GB</span>
+                  </div>
+                  <div class="meter-track"><div class="meter-fill" id="metrics-mem-bar" style="width: 0%"></div></div>
+                </div>
+              </div>
+              <div class="metrics-sub-row">
+                <span class="field-label">实时网速：</span>
+                <span class="mono metrics-net" id="metrics-net-val">↓ 0 KB/s · ↑ 0 KB/s</span>
+              </div>
+              <div class="disks-strip" id="metrics-disks-list"></div>
+              <div class="procs-mini-list" id="metrics-procs-list"></div>
+            </article>
+
+            <article class="card" data-stagger="2">
+              <div class="card-head">
+                <h2 class="card-title">大文件与缓存透视</h2>
+                <span class="card-subtitle mono" id="disk-scan-meta">安全移入回收站</span>
+              </div>
+              <div class="disk-toolbar">
+                <input type="text" id="disk-scan-input" class="text-input mono disk-path-input" placeholder="输入或选择扫描目录..." />
+                <button class="btn btn-secondary btn-sm" id="btn-disk-pick">浏览</button>
+                <button class="btn btn-primary btn-sm" id="btn-disk-scan" data-module="diskscan">扫描</button>
+              </div>
+              <div class="disk-presets-row">
+                <button class="target-chip" data-scan-preset="downloads">下载目录</button>
+                <button class="target-chip" data-scan-preset="documents">文档目录</button>
+                <button class="target-chip" data-scan-preset="desktop">桌面</button>
+                <span class="inline-feedback" id="disk-feedback" hidden></span>
+              </div>
+              <div class="disk-scan-list" id="disk-scan-list"></div>
+            </article>
+          </div>
+        </section>
+
+        <!-- 视图 5：系统集成 -->
+        <section id="view-system" class="view" role="tabpanel" hidden>
+          <article class="card" data-stagger="0">
+            <div class="card-head">
+              <h2 class="card-title">系统环境集成</h2>
+              <span class="card-subtitle">作用于当前用户账户</span>
+            </div>
+
+            <div class="control-list">
+              <div class="control-row">
+                <div class="row-info">
+                  <div class="row-title-wrap">
+                    <span class="status-dot" id="ctx-dot"></span>
+                    <span class="row-title">资源管理器右键菜单</span>
+                    <span class="row-state mono" id="ctx-state">检测中</span>
+                  </div>
+                  <p class="row-desc">提供复制正斜杠路径、计算 SHA-256 与安全清理空目录</p>
+                </div>
+                <div class="row-actions">
+                  <button class="toggle" id="toggle-ctx" data-module="ctx" role="switch" aria-checked="false" aria-label="安装或卸载右键效率菜单">
+                    <span class="toggle-thumb"></span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="hairline"></div>
+
+              <div class="control-row">
+                <div class="row-info">
+                  <div class="row-title-wrap">
+                    <span class="row-title">PowerShell 终端别名</span>
+                  </div>
+                  <p class="row-desc">注册 <code class="mono-inline">cbox</code> 与常用快捷命令至用户 Profile</p>
+                </div>
+                <div class="row-actions">
+                  <button class="btn btn-secondary" id="btn-install-ps" data-module="setup">安装命令 cbox</button>
+                </div>
+              </div>
+
+              <div class="hairline"></div>
+
+              <div class="control-row">
+                <div class="row-info">
+                  <div class="row-title-wrap">
+                    <span class="row-title">桌面快捷方式</span>
+                  </div>
+                  <p class="row-desc">生成工具箱主面板、秒记浮窗与代理切换桌面入口</p>
+                </div>
+                <div class="row-actions">
+                  <button class="btn btn-secondary" id="btn-install-shortcuts" data-module="setup">生成快捷方式</button>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <div class="grid-system-bottom">
+            <article class="card" data-stagger="1">
+              <div class="card-head">
+                <h2 class="card-title">回归质量自检</h2>
+                <span class="card-subtitle">Python + PowerShell</span>
+              </div>
+              <p class="row-desc self-test-desc">覆盖核心脚本边界逻辑、UTF-8 BOM 编码完整性及界面无障碍契约</p>
+              <div class="self-test-action">
+                <button class="btn btn-primary" id="btn-self-test" data-module="selftest">运行自检测试</button>
+              </div>
+            </article>
+
+            <article class="card" data-stagger="2">
+              <div class="card-head">
+                <h2 class="card-title">运行环境摘要</h2>
+                <span class="card-subtitle">只读诊断</span>
+              </div>
+              <dl class="env-table">
+                <div class="env-row">
+                  <dt>Python 运行时</dt>
+                  <dd class="mono" id="env-python">检测中</dd>
+                </div>
+                <div class="env-row">
+                  <dt>个人覆盖配置</dt>
+                  <dd class="mono" id="env-config">检测中</dd>
+                </div>
+                <div class="env-row">
+                  <dt>随手记模式</dt>
+                  <dd class="mono" id="env-note-mode">inbox</dd>
+                </div>
+                <div class="env-row">
+                  <dt>日志目录</dt>
+                  <dd class="mono" id="env-logs-dir">logs</dd>
+                </div>
+              </dl>
+            </article>
+          </div>
+        </section>
+
+        <!-- 视图 6：热键速查与快捷短语编辑 -->
+        <section id="view-hotkeys" class="view" role="tabpanel" hidden>
+          <div class="grid-hotkeys">
+            <article class="card" data-stagger="0">
+              <div class="card-head">
+                <h2 class="card-title">面板快捷键</h2>
+                <span class="card-subtitle">窗口聚焦时可用</span>
+              </div>
+              <div class="hotkey-list" id="panel-hotkeys-list"></div>
+            </article>
+
+            <article class="card" data-stagger="1">
+              <div class="card-head">
+                <h2 class="card-title">桌面全局热键</h2>
+                <span class="card-subtitle">需运行 AutoHotkey v2 套件</span>
+              </div>
+              <div class="hotkey-list" id="global-hotkeys-list"></div>
+            </article>
+          </div>
+
+          <article class="card" data-stagger="2">
+            <div class="card-head">
+              <div class="card-head-left">
+                <h2 class="card-title">快捷短语扩展编辑器</h2>
+                <span class="card-subtitle mono" id="hotstrings-meta">实时写入本地配置并同步 AHK</span>
+              </div>
+              <span class="inline-feedback" id="hotstring-feedback" hidden></span>
+            </div>
+            <div class="hs-editor-row">
+              <input type="hidden" id="hs-old-trigger" />
+              <input type="text" id="hs-trigger-input" class="text-input mono hs-trig-input" placeholder=";wx（触发词）" autocomplete="off" />
+              <input type="text" id="hs-content-input" class="text-input hs-val-input" placeholder="输入展开后的完整短语文本..." autocomplete="off" />
+              <button class="btn btn-primary btn-sm" id="btn-hs-save">保存短语</button>
+              <button class="btn btn-ghost btn-sm" id="btn-hs-reset" title="清空当前编辑栏">重置</button>
+            </div>
+            <div class="hotstring-grid" id="hotstrings-list"></div>
+          </article>
+        </section>
+      </main>
+
+      <!-- 底部可折叠日志抽屉与轻量状态栏 -->
+      <footer class="drawer-dock" id="drawer-dock">
+        <div class="drawer-collapse" id="log-drawer" aria-hidden="true">
+          <div class="drawer-panel">
+            <div class="drawer-header">
+              <span class="drawer-title">输出与演练明细</span>
+              <div class="drawer-actions">
+                <button class="btn btn-ghost btn-sm" id="btn-copy-log">复制</button>
+                <button class="btn btn-ghost btn-sm" id="btn-clear-log">清空</button>
+                <button class="btn btn-ghost btn-sm" id="btn-collapse-log">收起</button>
+              </div>
+            </div>
+            <div class="log-viewport mono" id="log-viewport" tabindex="0" aria-label="输出日志"></div>
+          </div>
+        </div>
+
+        <div class="statusbar">
+          <div class="status-summary">
+            <span class="status-dot ok" id="bar-dot"></span>
+            <span class="status-latest" id="bar-latest">就绪，推荐使用演练预览核对变动后再执行文件整理</span>
+          </div>
+          <div class="statusbar-right">
+            <span class="busy-pill mono" id="bar-busy" hidden>执行中</span>
+            <button class="btn btn-danger btn-sm" id="btn-abort" hidden>中止任务</button>
+            <button class="drawer-toggle-btn" id="btn-toggle-drawer" aria-expanded="false">
+              <span>输出明细</span>
+              <span class="log-count mono" id="log-count">0</span>
+              <span class="shortcut-pair" aria-hidden="true">
+                <kbd class="keycap">Ctrl</kbd><kbd class="keycap">J</kbd>
+              </span>
+            </button>
+          </div>
+        </div>
+      </footer>
+    </div>
+  </div>
+  </div>
+
+  <!-- 内置暗色模态确认框（淡入模糊 + 缩放浮现） -->
+  <div class="modal-backdrop" id="modal-backdrop" aria-hidden="true">
+    <div class="modal-dialog" role="dialog" aria-modal="true" aria-labelledby="modal-title">
+      <div class="modal-header">
+        <span class="status-dot" id="modal-dot"></span>
+        <h3 class="modal-title" id="modal-title">确认操作</h3>
+      </div>
+      <p class="modal-message" id="modal-message"></p>
+      <pre class="modal-detail mono" id="modal-detail" hidden></pre>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" id="modal-cancel">取消</button>
+        <button class="btn btn-primary" id="modal-confirm">确认</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 手机空中飞鼠扫码配对弹窗 -->
+  <div class="modal-backdrop" id="qr-modal-backdrop" aria-hidden="true">
+    <div class="modal-dialog qr-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="qr-modal-title">
+      <div class="modal-header">
+        <span class="status-dot ok" id="qr-modal-dot"></span>
+        <h3 class="modal-title" id="qr-modal-title">手机空中飞鼠扫码连接</h3>
+      </div>
+      <div class="qr-tabs" role="tablist">
+        <button class="btn btn-secondary is-active" id="qr-tab-pair" type="button">扫码直连</button>
+        <button class="btn btn-secondary" id="qr-tab-setup" type="button">iPhone 首次装证书</button>
+      </div>
+      <div class="qr-box">
+        <img id="qr-preview-img" alt="配对二维码" />
+      </div>
+      <p class="modal-message" id="qr-modal-hint">确保手机与电脑在同一局域网 Wi-Fi 下，用系统相机或浏览器扫码直连。</p>
+      <pre class="modal-detail mono" id="qr-modal-url"></pre>
+      <div class="modal-actions">
+        <button class="btn btn-secondary" id="qr-copy-url" type="button">复制链接</button>
+        <button class="btn btn-primary" id="qr-close-btn" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="aurora_bg.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

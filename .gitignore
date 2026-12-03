@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# 本地个人配置与日志
+*.local.json
+*.local.ahk
+logs/
+*.log
+temp/
