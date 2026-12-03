@@ -180,19 +180,25 @@ print(json.dumps(st.__dict__, ensure_ascii=False))
 import sys
 sys.path.insert(0, r'$PyDir')
 import toolbox_core
-active, pid = toolbox_core.read_watcher_status("air_mouse")
-if active:
-    print(f"ALREADY:{pid}")
-else:
-    proc = toolbox_core.start_background_python("air_mouse_server.py", ["--watch"])
-    print(f"STARTED:{proc.pid}")
+active, pid = toolbox_core.read_watcher_status('air_mouse')
+print(('ALREADY:' + str(pid)) if active else 'IDLE')
 "@
-                $res = (& python -c $pyCheck).Trim()
+                $res = ((& python -c $pyCheck) | Out-String).Trim()
                 if ($res.StartsWith("ALREADY:")) {
                     Write-Host "[提示] 手机空中飞鼠已在运行中 (PID $($res.Substring(8)))。" -ForegroundColor Yellow
                 } else {
-                    Write-Host "[完成] 已在后台启动手机空中飞鼠服务 ($res)，等待就绪..." -ForegroundColor Green
-                    Start-Sleep -Milliseconds 900
+                    $pyw = Get-Command pythonw.exe -ErrorAction SilentlyContinue
+                    if ($pyw) {
+                        $proc = Start-Process -FilePath $pyw.Source -ArgumentList "`"$amScript`"", "--watch" -WorkingDirectory $RootDir -PassThru
+                    } else {
+                        $proc = Start-Process -FilePath "python.exe" -ArgumentList "`"$amScript`"", "--watch" -WorkingDirectory $RootDir -WindowStyle Hidden -PassThru
+                    }
+                    Write-Host "[完成] 已在后台启动手机空中飞鼠服务 (PID $($proc.Id))，等待就绪..." -ForegroundColor Green
+                    for ($i = 0; $i -lt 15; $i++) {
+                        Start-Sleep -Milliseconds 300
+                        $stRaw = (& python $amScript --status) | Out-String
+                        if ($stRaw -match '"running":\s*true') { break }
+                    }
                 }
                 & python $amScript --qr
             }
@@ -201,10 +207,10 @@ else:
 import sys
 sys.path.insert(0, r'$PyDir')
 import toolbox_core
-ok = toolbox_core.stop_watcher_by_pid("air_mouse")
-print("STOPPED" if ok else "NOT_RUNNING")
+ok = toolbox_core.stop_watcher_by_pid('air_mouse')
+print('STOPPED' if ok else 'NOT_RUNNING')
 "@
-                $res = (& python -c $pyStop).Trim()
+                $res = ((& python -c $pyStop) | Out-String).Trim()
                 if ($res -eq "STOPPED") {
                     Write-Host "[完成] 已停止手机空中飞鼠服务。" -ForegroundColor Green
                 } else {

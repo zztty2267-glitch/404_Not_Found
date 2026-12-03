@@ -191,6 +191,33 @@ def test_local_ca_and_dynamic_san_resign(tmp_path: Path) -> None:
     assert "10.0.0.55" in ip_strs_2
 
 
+def test_rank_windows_ipconfig_prefers_physical_gateway_adapter() -> None:
+    sample = """
+Unknown adapter Meta:
+
+   IPv4 Address. . . . . . . . . . . : 198.18.0.1
+   Default Gateway . . . . . . . . . : 198.18.0.2
+
+Ethernet adapter VMware Network Adapter VMnet8:
+
+   IPv4 Address. . . . . . . . . . . : 192.168.180.1
+   Default Gateway . . . . . . . . . :
+
+Ethernet adapter vEthernet (Default Switch):
+
+   IPv4 Address. . . . . . . . . . . : 172.21.112.1
+   Default Gateway . . . . . . . . . :
+
+Ethernet adapter 以太网:
+
+   IPv4 Address. . . . . . . . . . . : 172.30.80.141
+   Default Gateway . . . . . . . . . : 172.30.255.254
+"""
+    ranked = air_mouse_tls.rank_windows_ipconfig_ips(sample)
+    assert ranked[0] == "172.30.80.141"
+    assert "198.18.0.1" not in ranked
+
+
 # ---------------------------------------------------------------------------
 # 3. Windows 输入注入编码与虚拟桌面坐标映射测试
 # ---------------------------------------------------------------------------

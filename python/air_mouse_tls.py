@@ -10,9 +10,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import ipaddress
 import json
+import os
 from pathlib import Path
+import re
 import socket
 import ssl
+import subprocess
 from typing import Iterable
 
 
@@ -51,26 +54,135 @@ def _is_valid_lan_ipv4(ip_str: str) -> bool:
     return addr.is_private
 
 
+VIRTUAL_ADAPTER_KEYWORDS = (
+    "vmware",
+    "vmnet",
+    "vethernet",
+    "virtual",
+    "hyper-v",
+    "meta",
+    "clash",
+    "mihomo",
+    "wireguard",
+    "tailscale",
+    "zerotier",
+    "wsl",
+    "docker",
+    "loopback",
+    "tap-",
+    "tun",
+)
+
+_IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
+
+
+def rank_windows_ipconfig_ips(ipconfig_text: str) -> list[str]:
+    """解析 ipconfig 文本并按物理局域网连通优先级排序有效 IPv4 列表。"""
+    scored: list[tuple[int, str]] = []
+    adapter_name = ""
+    adapter_ips: list[str] = []
+    has_gateway = False
+
+    def _flush() -> None:
+        if not adapter_ips:
+            return
+        lower_name = adapter_name.lower()
+        is_virtual = any(kw in lower_name for kw in VIRTUAL_ADAPTER_KEYWORDS)
+        score = 0
+        if not is_virtual:
+            score += 100
+        if has_gateway:
+            score += 50
+        if any(k in lower_name for k in ("wlan", "wi-fi", "wifi", "无线", "ethernet", "以太网")):
+            score += 20
+        for ip_str in adapter_ips:
+            scored.append((score, ip_str))
+
+    for raw_line in ipconfig_text.splitlines():
+        line = raw_line.rstrip()
+        if not line:
+            continue
+        if not line[0].isspace() and line.endswith(":"):
+            _flush()
+            adapter_name = line[:-1].strip()
+            adapter_ips = []
+            has_gateway = False
+            continue
+
+        stripped = line.strip()
+        lower_line = stripped.lower()
+        if "ipv4" in lower_line and ":" in stripped:
+            val = stripped.split(":", 1)[1]
+            m = _IPV4_RE.search(val)
+            if m and _is_valid_lan_ipv4(m.group(1)):
+                adapter_ips.append(m.group(1))
+        elif ("default gateway" in lower_line or "默认网关" in stripped) and ":" in stripped:
+            val = stripped.split(":", 1)[1].strip()
+            if val:
+                has_gateway = True
+        elif adapter_ips and _IPV4_RE.fullmatch(stripped) and has_gateway is False:
+            # 处理网关跨行（先 IPv6 后 IPv4）的延续行
+            pass
+
+    _flush()
+    scored.sort(key=lambda item: item[0], reverse=True)
+    ordered: list[str] = []
+    for _score, ip_str in scored:
+        if ip_str not in ordered:
+            ordered.append(ip_str)
+    return ordered
+
+
+def _detect_windows_ipconfig_ips() -> list[str]:
+    if os.name != "nt":
+        return []
+    try:
+        proc = subprocess.run(
+            ["ipconfig"],
+            capture_output=True,
+            timeout=3,
+            creationflags=0x08000000,
+        )
+        raw = proc.stdout
+        for enc in ("utf-8", "gbk", "cp437"):
+            try:
+                text = raw.decode(enc)
+                return rank_windows_ipconfig_ips(text)
+            except UnicodeDecodeError:
+                continue
+        return rank_windows_ipconfig_ips(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return []
+
+
 def detect_lan_ips() -> tuple[str, list[str]]:
-    """探测本机主局域网 IPv4 及全部可用私网 IPv4 列表。"""
-    primary_ip = ""
+    """探测本机主局域网 IPv4 及全部可用私网 IPv4 列表（优先物理网卡与默认网关）。"""
+    collected: list[str] = []
+
+    # 1. Windows 优先从 ipconfig 解析带默认网关的物理网卡 IP（避免被 Clash Tun 或 VMnet8 抢占主 IP）
+    for ip_str in _detect_windows_ipconfig_ips():
+        if ip_str not in collected:
+            collected.append(ip_str)
+
+    # 2. 跨平台默认路由 UDP 探测
     for probe_target in (("223.5.5.5", 80), ("8.8.8.8", 80), ("192.168.1.1", 80)):
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
             sock.connect(probe_target)
             cand = sock.getsockname()[0]
-            if _is_valid_lan_ipv4(cand):
-                primary_ip = cand
+            if _is_valid_lan_ipv4(cand) and cand not in collected:
+                # 若尚未识别出物理网卡 IP，则将直连探测结果置于首位
+                if not collected:
+                    collected.insert(0, cand)
+                else:
+                    collected.append(cand)
                 break
         except OSError:
             pass
         finally:
             sock.close()
 
-    collected: list[str] = []
-    if primary_ip:
-        collected.append(primary_ip)
-
+    # 3. 兜底枚举本机全部私网 IP
     try:
         hostname = socket.gethostname()
         for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
@@ -82,7 +194,7 @@ def detect_lan_ips() -> tuple[str, list[str]]:
 
     if not collected:
         collected.append("127.0.0.1")
-    return (primary_ip or collected[0], collected)
+    return (collected[0], collected)
 
 
 def _load_cryptography():

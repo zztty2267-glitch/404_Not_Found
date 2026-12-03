@@ -21,6 +21,9 @@ import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.convenientbox.airmouse.databinding.ActivityMainBinding
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
@@ -62,6 +65,31 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
         super.onCreate(savedInstanceState)
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
+
+        // 适配 Android 15 默认 Edge-to-Edge：为状态栏/挖孔区/底部导航栏/软键盘预留安全内边距
+        WindowCompat.getInsetsController(window, window.decorView).apply {
+            isAppearanceLightStatusBars = false
+            isAppearanceLightNavigationBars = false
+        }
+        val basePadLeft = binding.rootContainer.paddingLeft
+        val basePadTop = binding.rootContainer.paddingTop
+        val basePadRight = binding.rootContainer.paddingRight
+        val basePadBottom = binding.rootContainer.paddingBottom
+        ViewCompat.setOnApplyWindowInsetsListener(binding.rootContainer) { view, windowInsets ->
+            val insets = windowInsets.getInsets(
+                WindowInsetsCompat.Type.systemBars()
+                    or WindowInsetsCompat.Type.displayCutout()
+                    or WindowInsetsCompat.Type.ime()
+            )
+            view.setPadding(
+                basePadLeft + insets.left,
+                basePadTop + insets.top,
+                basePadRight + insets.right,
+                basePadBottom + insets.bottom,
+            )
+            windowInsets
+        }
+        ViewCompat.requestApplyInsets(binding.rootContainer)
 
         // 保持前台亮屏（配合极暗省电模式实现低功耗盲操）
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -456,8 +484,8 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
             prefs.swapVolumeKeys -> {
                 binding.tvVolumeHint.setText(R.string.volume_hint_swapped)
                 binding.tvVolumeHint.setTextColor(ContextCompat.getColor(this, R.color.status_ok))
-                binding.btnLeft.text = "左键（音量-）"
-                binding.btnRight.text = "右键（音量+）"
+                binding.btnLeft.text = "左键\n(音量-)"
+                binding.btnRight.text = "右键\n(音量+)"
             }
 
             else -> {
