@@ -2,10 +2,6 @@ name: Build Android AirMouse APK
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - "android_client/**"
-      - ".github/workflows/build-android-apk.yml"
 
 jobs:
   build-apk:

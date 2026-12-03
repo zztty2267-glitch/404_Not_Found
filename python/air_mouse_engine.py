@@ -222,15 +222,22 @@ class AirMouseProcessor:
         # 机身前向向量 f = (0, 1, 0)，计算水平右轴 r = normalize(f x g_hat)
         # (0, 1, 0) x (gx_u, gy_u, gz_u) = (gz_u, 0, -gx_u)
         dot_fg = gy_u
-        if abs(dot_fg) > 0.98:
+        if abs(dot_fg) > 0.95:
             rx, ry, rz = self._last_right_axis
         else:
             right_norm = _normalize3(gz_u, 0.0, -gx_u)
             if right_norm is None:
                 rx, ry, rz = self._last_right_axis
             else:
-                rx, ry, rz = right_norm
-                self._last_right_axis = right_norm
+                # 手机接近垂直平面时防止跨越 90 度导致水平右轴瞬间翻转
+                prev_rx, prev_ry, prev_rz = self._last_right_axis
+                if abs(gz_u) < 0.15 and (
+                    right_norm[0] * prev_rx + right_norm[1] * prev_ry + right_norm[2] * prev_rz
+                ) < 0.0:
+                    rx, ry, rz = prev_rx, prev_ry, prev_rz
+                else:
+                    rx, ry, rz = right_norm
+                    self._last_right_axis = right_norm
 
         omega_pitch = wx * rx + wy * ry + wz * rz
         return omega_yaw, omega_pitch

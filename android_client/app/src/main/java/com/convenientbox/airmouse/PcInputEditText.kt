@@ -10,7 +10,7 @@ import androidx.appcompat.widget.AppCompatEditText
 
 /**
  * 专为中文 IME 与语音听写转发定制的输入框：
- * - 实时模式下：直接拦截 InputConnection.commitText 将上屏中文/Emoji 发往 PC，不滞留拼音
+ * - 实时模式下：直接拦截 InputConnection.commitText 将上屏中文/Emoji 发往 PC，不滞留拼音，并防重入发送
  * - 空输入框下：捕获软件盘退格键 (deleteSurroundingText / KEYCODE_DEL) 无缝转发 PC Backspace
  */
 class PcInputEditText @JvmOverloads constructor(
@@ -24,15 +24,21 @@ class PcInputEditText @JvmOverloads constructor(
     var onBackspaceWhenEmpty: (() -> Unit)? = null
     var onEnterAction: (() -> Unit)? = null
 
+    private var isFlushing = false
+
     override fun onCreateInputConnection(outAttrs: EditorInfo): InputConnection? {
         val base = super.onCreateInputConnection(outAttrs) ?: return null
         return object : InputConnectionWrapper(base, true) {
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
                 val str = text?.toString().orEmpty()
-                if (realtimeMode && str.isNotEmpty()) {
-                    // 清空当前拼音组合占位，直接将最终中文上屏文本发送给 PC
-                    super.commitText("", 1)
-                    onCommitToPc?.invoke(str)
+                if (realtimeMode && str.isNotEmpty() && !isFlushing) {
+                    isFlushing = true
+                    try {
+                        super.commitText("", 1)
+                        onCommitToPc?.invoke(str)
+                    } finally {
+                        isFlushing = false
+                    }
                     return true
                 }
                 return super.commitText(text, newCursorPosition)
@@ -40,11 +46,16 @@ class PcInputEditText @JvmOverloads constructor(
 
             override fun finishComposingText(): Boolean {
                 val ok = super.finishComposingText()
-                if (realtimeMode) {
+                if (realtimeMode && !isFlushing) {
                     val remaining = this@PcInputEditText.text?.toString().orEmpty()
                     if (remaining.isNotEmpty()) {
-                        this@PcInputEditText.setText("")
-                        onCommitToPc?.invoke(remaining)
+                        isFlushing = true
+                        try {
+                            this@PcInputEditText.setText("")
+                            onCommitToPc?.invoke(remaining)
+                        } finally {
+                            isFlushing = false
+                        }
                     }
                 }
                 return ok

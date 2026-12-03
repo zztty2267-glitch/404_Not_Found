@@ -82,6 +82,27 @@ def test_roll_compensation_and_ios_gravity_alignment() -> None:
     assert ios_dy == 0
 
 
+def test_vertical_pitch_continuity_across_90_deg() -> None:
+    """躺姿胸前握持接近竖直平面并微幅跨越 90 度时，上下俯仰方向不得突跳反转。"""
+    cfg = air_mouse_engine.AirMouseConfig(deadzone_rad=0.0, sensitivity=1000.0)
+    proc = air_mouse_engine.AirMouseProcessor(cfg)
+
+    t = 1.0
+    # 手机略向后仰 (gz > 0)，然后微幅越过竖直 (gz < 0)，保持绕 +X 抬腕角速度
+    steps = [
+        (0.6, 0.0, 9.75, 0.25),
+        (0.6, 0.0, 9.78, 0.08),
+        (0.6, 0.0, 9.78, -0.08),
+    ]
+    dys: list[int] = []
+    for wx, gx, gy, gz in steps:
+        _, dy = proc.process_imu(wx, 0.0, 0.0, gx, gy, gz, 0.02, now=t)
+        dys.append(dy)
+        t += 0.02
+    assert all(dy <= 0 for dy in dys)
+    assert dys[-1] < 0
+
+
 def test_bias_calibration_and_heisenberg_click_stabilization() -> None:
     cfg = air_mouse_engine.AirMouseConfig(
         deadzone_rad=0.01,
@@ -262,6 +283,13 @@ def test_win_input_injector_releases_stuck_buttons() -> None:
     assert injector._pressed_buttons == set()
     assert recorded[-1][0].mi.dwFlags == win_input.MOUSEEVENTF_LEFTUP
 
+    if win_input.os.name == "nt":
+        k32, u32 = win_input.WinInputInjector._configure_clipboard_apis()
+        assert k32.GlobalAlloc.restype is ctypes.c_void_p
+        assert k32.GlobalLock.restype is ctypes.c_void_p
+        assert u32.GetClipboardData.restype is ctypes.c_void_p
+        assert u32.SetClipboardData.restype is ctypes.c_void_p
+
 
 # ---------------------------------------------------------------------------
 # 4. 服务端端到端异步集成测试 (HTTP/HTTPS/WSS/UDP/QR)
@@ -406,6 +434,18 @@ def test_air_mouse_server_end_to_end(tmp_path: Path) -> None:
                 udp_sock.sendto(good_pkt, ("127.0.0.1", meta["udp_port"]))
                 await asyncio.sleep(0.04)
                 assert any(kind == "move" and val[0] > 0 for kind, val in events)
+
+                # 6. 模拟 App 0.05 秒内迅速重连 WS，旧序号 seq=1 应立即被服务端重新接受
+                events.clear()
+                async with aiohttp.ClientSession() as session2:
+                    async with session2.ws_connect(
+                        f"wss://127.0.0.1:{meta['https_port']}/ws?token=test-secret-token-xyz",
+                        ssl=client_ssl,
+                    ) as ws2:
+                        _ = await ws2.receive_json()
+                        udp_sock.sendto(good_pkt, ("127.0.0.1", meta["udp_port"]))
+                        await asyncio.sleep(0.04)
+                        assert any(kind == "move" and val[0] > 0 for kind, val in events)
             finally:
                 udp_sock.close()
         finally:

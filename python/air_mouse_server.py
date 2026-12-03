@@ -121,6 +121,11 @@ class _UdpImuProtocol(asyncio.DatagramProtocol):
         self._service = service
         self._last_seq_by_peer: dict[str, tuple[int, float]] = {}
 
+    def reset_peer(self, peer_ip: str | None) -> None:
+        """新会话建立时重置该客户端的 UDP 序号状态，避免 2 秒内快速重连被拒。"""
+        if peer_ip:
+            self._last_seq_by_peer.pop(peer_ip, None)
+
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
         peer_ip = addr[0]
         now = time.monotonic()
@@ -200,6 +205,7 @@ class AirMouseService:
         self._app: web.Application | None = None
         self._runner: web.AppRunner | None = None
         self._udp_transport: asyncio.DatagramTransport | None = None
+        self._udp_protocol: _UdpImuProtocol | None = None
         self._active_ws: set[web.WebSocketResponse] = set()
 
     def _build_app(self) -> web.Application:
@@ -268,6 +274,10 @@ class AirMouseService:
         ws = web.WebSocketResponse(heartbeat=20.0)
         await ws.prepare(request)
         self._active_ws.add(ws)
+        if self._udp_protocol is not None:
+            peername = request.transport.get_extra_info("peername") if request.transport else None
+            peer_ip = str(peername[0]) if peername else (request.remote or "")
+            self._udp_protocol.reset_peer(peer_ip)
 
         try:
             await ws.send_json(
@@ -289,8 +299,9 @@ class AirMouseService:
                     break
         finally:
             self._active_ws.discard(ws)
-            self.injector.release_all_buttons()
-            self.processor.release_all_buttons()
+            if not self._active_ws:
+                self.injector.release_all_buttons()
+                self.processor.release_all_buttons()
         return ws
 
     async def _dispatch_ws_message(self, ws: web.WebSocketResponse, raw_text: str) -> None:
@@ -496,11 +507,12 @@ class AirMouseService:
                 self.bound_https_port = int(https_site._server.sockets[0].getsockname()[1])
 
         loop = asyncio.get_running_loop()
-        transport, _ = await loop.create_datagram_endpoint(
+        transport, protocol = await loop.create_datagram_endpoint(
             lambda: _UdpImuProtocol(self),
             local_addr=(self.host, self.requested_udp_port),
         )
         self._udp_transport = transport
+        self._udp_protocol = protocol if isinstance(protocol, _UdpImuProtocol) else None
         sockname = transport.get_extra_info("sockname")
         if sockname:
             self.bound_udp_port = int(sockname[1])

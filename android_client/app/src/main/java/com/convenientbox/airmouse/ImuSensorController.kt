@@ -10,7 +10,7 @@ import android.hardware.SensorManager
  * 120Hz 原生陀螺仪 + 重力矢量传感器采集控制器。
  *
  * 优先使用硬件/融合 TYPE_GRAVITY；若部分低端设备缺失该虚拟传感器，
- * 自动回退为 TYPE_ACCELEROMETER 一阶低通重力估计，确保 Roll 补偿始终可靠。
+ * 自动回退为 TYPE_ACCELEROMETER 一阶低通重力估计；若部分系统限制高采样率权限，自动降级 GAME 档。
  */
 class ImuSensorController(
     context: Context,
@@ -27,10 +27,7 @@ class ImuSensorController(
         get() = gyroSensor != null
 
     @Volatile
-    private var touchClutchActive = false
-
-    @Volatile
-    private var volumeHeldActive = false
+    private var clutchActive = false
 
     @Volatile
     private var freeMode = false
@@ -47,13 +44,20 @@ class ImuSensorController(
         if (started || gyroSensor == null) return
         started = true
         lastGyroTimestampNs = 0L
-        // 8333us 对应 120Hz（<= 200Hz 无需 Android 12+ HIGH_SAMPLING_RATE_SENSORS 权限）
         val periodUs = 8333
-        sensorManager.registerListener(this, gyroSensor, periodUs)
+        registerWithFallback(gyroSensor, periodUs)
         if (gravitySensor != null) {
-            sensorManager.registerListener(this, gravitySensor, periodUs)
+            registerWithFallback(gravitySensor, periodUs)
         } else if (accelSensor != null) {
-            sensorManager.registerListener(this, accelSensor, periodUs)
+            registerWithFallback(accelSensor, periodUs)
+        }
+    }
+
+    private fun registerWithFallback(sensor: Sensor, periodUs: Int) {
+        try {
+            sensorManager.registerListener(this, sensor, periodUs)
+        } catch (_: SecurityException) {
+            sensorManager.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
         }
     }
 
@@ -65,12 +69,8 @@ class ImuSensorController(
         wasEmittingActive = false
     }
 
-    fun setTouchClutch(active: Boolean) {
-        touchClutchActive = active
-    }
-
-    fun setVolumeHeld(active: Boolean) {
-        volumeHeldActive = active
+    fun setClutchActive(active: Boolean) {
+        clutchActive = active
     }
 
     fun setFreeMode(enabled: Boolean) {
@@ -105,7 +105,7 @@ class ImuSensorController(
                 }
                 lastGyroTimestampNs = nowNs
 
-                val clutch = touchClutchActive || volumeHeldActive
+                val clutch = clutchActive
                 val active = clutch || freeMode
                 if (active) {
                     wasEmittingActive = true
@@ -121,7 +121,6 @@ class ImuSensorController(
                         freeMode = freeMode,
                     )
                 } else if (wasEmittingActive) {
-                    // 离合刚松开时补发 1 帧 clutch=false，通知 PC 端清空 1€ 滤波器和残差
                     wasEmittingActive = false
                     client.sendImu(
                         gx = 0f,

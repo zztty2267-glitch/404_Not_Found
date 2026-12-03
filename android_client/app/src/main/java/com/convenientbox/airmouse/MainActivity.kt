@@ -49,6 +49,7 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     private val activeVolumeButtons = mutableMapOf<Int, String>()
     private var touchClutchActive = false
     private var touchLeftHeld = false
+    private var touchRightHeld = false
 
     private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
         val contents = result.contents ?: return@registerForActivityResult
@@ -112,6 +113,9 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     override fun onResume() {
         super.onResume()
         sensorController.start()
+        if (!client.isConnected) {
+            prefs.lastConfig?.let { client.connect(it) }
+        }
         refreshPadState()
     }
 
@@ -144,16 +148,18 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                         activeVolumeButtons[code] = mappedButton
                         vibrateLight()
                         client.sendMouseButton(mappedButton, "down")
-                        updateSensorVolumeHold()
+                        syncClutchToSensor()
                         refreshBottomButtonsVisual()
                     }
                 }
 
                 KeyEvent.ACTION_UP -> {
-                    val mappedButton = activeVolumeButtons.remove(code) ?: resolveVolumeButton(code)
-                    client.sendMouseButton(mappedButton, "up")
-                    updateSensorVolumeHold()
-                    refreshBottomButtonsVisual()
+                    val mappedButton = activeVolumeButtons.remove(code)
+                    if (mappedButton != null) {
+                        client.sendMouseButton(mappedButton, "up")
+                        syncClutchToSensor()
+                        refreshBottomButtonsVisual()
+                    }
                 }
             }
             return true
@@ -170,8 +176,9 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
         }
     }
 
-    private fun updateSensorVolumeHold() {
-        sensorController.setVolumeHeld(activeVolumeButtons.isNotEmpty())
+    private fun syncClutchToSensor() {
+        val active = touchClutchActive || touchLeftHeld || activeVolumeButtons.isNotEmpty()
+        sensorController.setClutchActive(active)
         refreshPadState()
     }
 
@@ -187,11 +194,13 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
             touchLeftHeld = false
             client.sendMouseButton("left", "up")
         }
+        if (touchRightHeld) {
+            touchRightHeld = false
+            client.sendMouseButton("right", "up")
+        }
         touchClutchActive = false
-        sensorController.setTouchClutch(false)
-        sensorController.setVolumeHeld(false)
+        syncClutchToSensor()
         refreshBottomButtonsVisual()
-        refreshPadState()
     }
 
     private fun initUiFromPrefs() {
@@ -321,6 +330,7 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun bindTouchPadAndWheel() {
+        var activePointerId = MotionEvent.INVALID_POINTER_ID
         var lastX = 0f
         var lastY = 0f
         var movedDist = 0f
@@ -330,30 +340,48 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
         binding.touchPad.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    activePointerId = ev.getPointerId(0)
                     lastX = ev.x
                     lastY = ev.y
                     movedDist = 0f
                     downTimeMs = SystemClock.uptimeMillis()
                     touchClutchActive = true
-                    sensorController.setTouchClutch(true)
-                    refreshPadState()
+                    syncClutchToSensor()
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = ev.x - lastX
-                    val dy = ev.y - lastY
-                    lastX = ev.x
-                    lastY = ev.y
-                    movedDist += hypot(dx, dy)
-                    // 无陀螺仪的手机自动降级为触控板相对滑移
-                    if (!sensorController.hasGyroscope && (kotlin.math.abs(dx) > 0.3f || kotlin.math.abs(dy) > 0.3f)) {
-                        client.sendTouchMove(dx, dy)
+                    val idx = ev.findPointerIndex(activePointerId)
+                    if (idx >= 0) {
+                        val curX = ev.getX(idx)
+                        val curY = ev.getY(idx)
+                        val dx = curX - lastX
+                        val dy = curY - lastY
+                        lastX = curX
+                        lastY = curY
+                        movedDist += hypot(dx, dy)
+                        // 无陀螺仪的手机自动降级为触控板相对滑移
+                        if (!sensorController.hasGyroscope && (kotlin.math.abs(dx) > 0.3f || kotlin.math.abs(dy) > 0.3f)) {
+                            client.sendTouchMove(dx, dy)
+                        }
+                    }
+                }
+
+                MotionEvent.ACTION_POINTER_UP -> {
+                    val upIdx = ev.actionIndex
+                    if (ev.getPointerId(upIdx) == activePointerId) {
+                        val newIdx = if (upIdx == 0) 1 else 0
+                        if (newIdx < ev.pointerCount) {
+                            activePointerId = ev.getPointerId(newIdx)
+                            lastX = ev.getX(newIdx)
+                            lastY = ev.getY(newIdx)
+                        }
                     }
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    activePointerId = MotionEvent.INVALID_POINTER_ID
                     touchClutchActive = false
-                    sensorController.setTouchClutch(false)
+                    syncClutchToSensor()
                     val now = SystemClock.uptimeMillis()
                     if (now - downTimeMs < 220L && movedDist < 22f) {
                         if (now - lastTapTimeMs < 300L) {
@@ -366,7 +394,6 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                             }
                         }
                     }
-                    refreshPadState()
                 }
             }
             true
@@ -409,14 +436,14 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                     touchLeftHeld = true
                     v.setBackgroundResource(R.drawable.bg_mouse_btn_pressed)
                     client.sendMouseButton("left", "down")
-                    sensorController.setTouchClutch(true)
+                    syncClutchToSensor()
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     touchLeftHeld = false
                     v.setBackgroundResource(R.drawable.bg_mouse_btn)
                     client.sendMouseButton("left", "up")
-                    sensorController.setTouchClutch(touchClutchActive)
+                    syncClutchToSensor()
                 }
             }
             true
@@ -425,11 +452,13 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
         binding.btnRight.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    touchRightHeld = true
                     v.setBackgroundResource(R.drawable.bg_mouse_btn_pressed)
                     client.sendMouseButton("right", "down")
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    touchRightHeld = false
                     v.setBackgroundResource(R.drawable.bg_mouse_btn)
                     client.sendMouseButton("right", "up")
                 }
@@ -499,7 +528,7 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
 
     private fun refreshBottomButtonsVisual() {
         val leftActive = touchLeftHeld || activeVolumeButtons.values.contains("left")
-        val rightActive = activeVolumeButtons.values.contains("right")
+        val rightActive = touchRightHeld || activeVolumeButtons.values.contains("right")
         binding.btnLeft.setBackgroundResource(
             if (leftActive) R.drawable.bg_mouse_btn_pressed else R.drawable.bg_mouse_btn
         )
@@ -567,6 +596,13 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
         val colorRes = if (connected) R.color.status_ok else R.color.status_warn
         binding.connDot.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, colorRes))
         binding.tvStatus.text = if (connected) {
+            // 连接建立后立即把手机端保存的灵敏度与方向偏好同步到 PC，避免被服务端默认值覆盖
+            client.sendConfigUpdate(
+                sensitivity = prefs.sensitivity,
+                freeMode = prefs.freeMode,
+                invertX = prefs.invertX,
+                invertY = prefs.invertY,
+            )
             getString(
                 if (sensorController.hasGyroscope) R.string.status_connected_gyro
                 else R.string.status_connected_touch
@@ -584,16 +620,6 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     }
 
     override fun onServerConfigReceived(sensitivity: Int?, freeMode: Boolean?) {
-        if (sensitivity != null) {
-            prefs.sensitivity = sensitivity
-            binding.seekSens.progress = (sensitivity - 400).coerceIn(0, 1600)
-            binding.tvSensVal.text = sensitivity.toString()
-        }
-        if (freeMode != null) {
-            prefs.freeMode = freeMode
-            binding.swFreeMode.isChecked = freeMode
-            sensorController.setFreeMode(freeMode)
-            refreshPadState()
-        }
+        // 连接后由手机本地偏好主导配置，无需反向覆写手机本地参数
     }
 }

@@ -18,7 +18,9 @@
         android:layout_height="42dp"
         android:hint="例如 192.168.1.100"
         android:inputType="text"
-        android:singleLine="true" />
+        android:singleLine="true"
+        android:textColor="@color/text_primary"
+        android:textColorHint="@color/text_secondary" />
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -44,7 +46,9 @@
                 android:layout_width="match_parent"
                 android:layout_height="42dp"
                 android:inputType="number"
-                android:text="8764" />
+                android:text="8764"
+                android:textColor="@color/text_primary"
+                android:textColorHint="@color/text_secondary" />
         </LinearLayout>
 
         <LinearLayout
@@ -66,7 +70,9 @@
                 android:layout_width="match_parent"
                 android:layout_height="42dp"
                 android:inputType="number"
-                android:text="8766" />
+                android:text="8766"
+                android:textColor="@color/text_primary"
+                android:textColorHint="@color/text_secondary" />
         </LinearLayout>
     </LinearLayout>
 
@@ -84,5 +90,7 @@
         android:layout_height="42dp"
         android:hint="粘贴二维码中的 token 参数"
         android:inputType="text"
-        android:singleLine="true" />
+        android:singleLine="true"
+        android:textColor="@color/text_primary"
+        android:textColorHint="@color/text_secondary" />
 </LinearLayout>

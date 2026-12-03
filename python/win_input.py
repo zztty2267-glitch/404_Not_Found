@@ -333,6 +333,33 @@ class WinInputInjector:
             max(1, int(u32.GetSystemMetrics(SM_CYSCREEN))),
         )
 
+    @staticmethod
+    def _configure_clipboard_apis() -> tuple[Any, Any]:
+        """创建并配置 64 位安全的私有 kernel32/user32 剪贴板 API 原型，避免指针截断崩溃。"""
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+        k32.GlobalAlloc.restype = ctypes.c_void_p
+        k32.GlobalLock.argtypes = [ctypes.c_void_p]
+        k32.GlobalLock.restype = ctypes.c_void_p
+        k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+        k32.GlobalUnlock.restype = wintypes.BOOL
+        k32.GlobalFree.argtypes = [ctypes.c_void_p]
+        k32.GlobalFree.restype = ctypes.c_void_p
+
+        u32.OpenClipboard.argtypes = [wintypes.HWND]
+        u32.OpenClipboard.restype = wintypes.BOOL
+        u32.CloseClipboard.argtypes = []
+        u32.CloseClipboard.restype = wintypes.BOOL
+        u32.EmptyClipboard.argtypes = []
+        u32.EmptyClipboard.restype = wintypes.BOOL
+        u32.GetClipboardData.argtypes = [wintypes.UINT]
+        u32.GetClipboardData.restype = ctypes.c_void_p
+        u32.SetClipboardData.argtypes = [wintypes.UINT, ctypes.c_void_p]
+        u32.SetClipboardData.restype = ctypes.c_void_p
+        return k32, u32
+
     def _forward_uia_fallback(self, payload: dict[str, object]) -> None:
         """若启用了本地 AHK UIA 代理端口，转发被 UIPI 拦截的输入事件。"""
         if self._uia_fallback_port <= 0:
@@ -511,8 +538,7 @@ class WinInputInjector:
     def _get_clipboard_text() -> str | None:
         if os.name != "nt":
             return None
-        u32 = ctypes.windll.user32
-        k32 = ctypes.windll.kernel32
+        k32, u32 = WinInputInjector._configure_clipboard_apis()
         if not u32.OpenClipboard(None):
             return None
         try:
@@ -535,8 +561,7 @@ class WinInputInjector:
     def _set_clipboard_text(text: str) -> bool:
         if os.name != "nt":
             return False
-        u32 = ctypes.windll.user32
-        k32 = ctypes.windll.kernel32
+        k32, u32 = WinInputInjector._configure_clipboard_apis()
         raw = text.encode("utf-16-le") + b"\x00\x00"
         if not u32.OpenClipboard(None):
             return False

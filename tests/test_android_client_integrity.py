@@ -217,6 +217,14 @@ def test_github_workflow_and_build_script_exist() -> None:
     assert ps1.is_file()
     assert readme.is_file()
     wf_text = wf.read_text(encoding="utf-8")
+    assert "workflow_dispatch:" in wf_text
+    assert "\n  push:" not in wf_text
     assert "working-directory: android_client" in wf_text
     assert "assembleDebug" in wf_text
     assert "ConvenientBox-AirMouse-debug.apk" in wf_text
+
+    manifest_text = (ANDROID_DIR / "app" / "src" / "main" / "AndroidManifest.xml").read_text(encoding="utf-8")
+    assert "android.permission.HIGH_SAMPLING_RATE_SENSORS" in manifest_text
+
+    layout_text = (RES_DIR / "layout" / "activity_main.xml").read_text(encoding="utf-8")
+    assert "textMultiLine" not in layout_text

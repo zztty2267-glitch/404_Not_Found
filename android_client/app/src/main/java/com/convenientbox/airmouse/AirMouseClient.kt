@@ -17,13 +17,14 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.min
 import kotlin.math.pow
 
 /**
  * PC 服务端双通道客户端：
- * - WebSocket 控制通道（按键、滚轮、中文文本、快捷键、配置同步）
- * - 单线程 UDP 数据报通道（120Hz 高频 IMU 帧，零队头阻塞）
+ * - WebSocket 控制通道（按键、滚轮、中文文本、快捷键、配置同步），带 Epoch 防旧连接竞态
+ * - 单线程 UDP 数据报通道（120Hz 高频 IMU 帧，最新帧覆盖防积压、严格单调序号）
  */
 class AirMouseClient(
     private val listener: Listener,
@@ -34,6 +35,17 @@ class AirMouseClient(
         fun onServerConfigReceived(sensitivity: Int?, freeMode: Boolean?)
     }
 
+    private data class PendingImu(
+        val flags: Int,
+        val gx: Float,
+        val gy: Float,
+        val gz: Float,
+        val gravX: Float,
+        val gravY: Float,
+        val gravZ: Float,
+        val dtSeconds: Double,
+    )
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private val httpClient = OkHttpClient.Builder()
         .pingInterval(15, TimeUnit.SECONDS)
@@ -42,8 +54,13 @@ class AirMouseClient(
 
     private val udpExecutor = Executors.newSingleThreadExecutor()
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
-    private val udpSeq = AtomicLong(0L)
+    private val connectionEpoch = AtomicLong(0L)
     private val manualDisconnect = AtomicBoolean(false)
+    private val pendingImu = AtomicReference<PendingImu?>(null)
+    private val udpDrainScheduled = AtomicBoolean(false)
+
+    // 仅在 udpExecutor 单线程内读写，保证发送序列号严格单调递增不乱序
+    private var udpSeqCounter = 0L
 
     @Volatile
     private var currentConfig: PairingConfig? = null
@@ -68,28 +85,33 @@ class AirMouseClient(
     private var reconnectTask: ScheduledFuture<*>? = null
 
     fun connect(config: PairingConfig) {
+        val epoch = connectionEpoch.incrementAndGet()
         manualDisconnect.set(false)
         reconnectAttempt = 0
         reconnectTask?.cancel(false)
         currentConfig = config
         sessionKey = ImuPacketCodec.deriveSessionKey(config.token)
+        pendingImu.set(null)
         closeSocketsOnly()
 
         udpExecutor.execute {
+            if (epoch != connectionEpoch.get()) return@execute
             try {
                 udpAddress = InetAddress.getByName(config.ip)
                 udpSocket = DatagramSocket()
-                udpSeq.set(0L)
+                udpSeqCounter = 0L
             } catch (_: Exception) {
                 udpAddress = null
             }
         }
-        openWebSocket(config)
+        openWebSocket(config, epoch)
     }
 
     fun disconnect() {
+        connectionEpoch.incrementAndGet()
         manualDisconnect.set(true)
         reconnectTask?.cancel(false)
+        pendingImu.set(null)
         closeSocketsOnly()
         isConnected = false
         notifyState(false, "未连接")
@@ -102,20 +124,32 @@ class AirMouseClient(
         httpClient.dispatcher.executorService.shutdown()
     }
 
-    private fun openWebSocket(config: PairingConfig) {
-        if (manualDisconnect.get()) return
+    private fun openWebSocket(config: PairingConfig, epoch: Long) {
+        if (manualDisconnect.get() || epoch != connectionEpoch.get()) return
         notifyState(false, "正在连接 ${config.ip}...")
         val encodedToken = URLEncoder.encode(config.token, "UTF-8")
         val url = "ws://${config.ip}:${config.httpPort}/ws?token=$encodedToken"
         val request = Request.Builder().url(url).build()
-        webSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+
+        lateinit var newSocket: WebSocket
+        newSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
+            private fun isStale(): Boolean {
+                return epoch != connectionEpoch.get() || webSocket !== newSocket
+            }
+
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (isStale()) {
+                    webSocket.close(1000, "stale")
+                    return
+                }
                 isConnected = true
                 reconnectAttempt = 0
+                udpExecutor.execute { udpSeqCounter = 0L }
                 notifyState(true, "已连接 ${config.ip}")
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (isStale()) return
                 try {
                     val obj = JSONObject(text)
                     if (obj.optString("type") == "config") {
@@ -137,13 +171,15 @@ class AirMouseClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (isStale()) return
                 isConnected = false
                 if (!manualDisconnect.get()) {
-                    scheduleReconnect()
+                    scheduleReconnect(epoch)
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (isStale()) return
                 isConnected = false
                 if (response?.code == 403) {
                     manualDisconnect.set(true)
@@ -151,27 +187,34 @@ class AirMouseClient(
                     return
                 }
                 if (!manualDisconnect.get()) {
-                    scheduleReconnect()
+                    scheduleReconnect(epoch)
                 }
             }
         })
+        webSocket = newSocket
     }
 
-    private fun scheduleReconnect() {
+    private fun scheduleReconnect(epoch: Long) {
         val cfg = currentConfig ?: return
+        if (epoch != connectionEpoch.get()) return
         val delayMs = min(5000.0, 600.0 * 1.5.pow(reconnectAttempt.toDouble())).toLong()
         reconnectAttempt += 1
         notifyState(false, "已断开，${delayMs / 1000.0}s 后重连...")
         reconnectTask?.cancel(false)
-        reconnectTask = scheduler.schedule({ openWebSocket(cfg) }, delayMs, TimeUnit.MILLISECONDS)
+        reconnectTask = scheduler.schedule(
+            { openWebSocket(cfg, epoch) },
+            delayMs,
+            TimeUnit.MILLISECONDS,
+        )
     }
 
     private fun closeSocketsOnly() {
+        val oldWs = webSocket
+        webSocket = null
         try {
-            webSocket?.close(1000, "client reset")
+            oldWs?.close(1000, "client reset")
         } catch (_: Exception) {
         }
-        webSocket = null
         udpExecutor.execute {
             try {
                 udpSocket?.close()
@@ -200,33 +243,87 @@ class AirMouseClient(
         clutchActive: Boolean,
         freeMode: Boolean,
     ) {
+        if (!isConnected) return
         val cfg = currentConfig ?: return
         val key = sessionKey
         if (key.isEmpty()) return
-        val seq = udpSeq.incrementAndGet()
+
         var flags = 0
         if (clutchActive) flags = flags or ImuPacketCodec.FLAG_CLUTCH_ACTIVE
         if (freeMode) flags = flags or ImuPacketCodec.FLAG_FREE_MODE
 
+        pendingImu.set(
+            PendingImu(
+                flags = flags,
+                gx = gx,
+                gy = gy,
+                gz = gz,
+                gravX = gravX,
+                gravY = gravY,
+                gravZ = gravZ,
+                dtSeconds = dtSeconds,
+            )
+        )
+        if (!udpDrainScheduled.compareAndSet(false, true)) {
+            return
+        }
+
         udpExecutor.execute {
-            val sock = udpSocket ?: return@execute
-            val addr = udpAddress ?: return@execute
             try {
+                while (true) {
+                    val item = pendingImu.getAndSet(null) ?: break
+                    val sock = udpSocket ?: continue
+                    val addr = udpAddress ?: continue
+                    udpSeqCounter += 1L
+                    val pkt = ImuPacketCodec.packImuPacket(
+                        seq = udpSeqCounter,
+                        flags = item.flags,
+                        gx = item.gx,
+                        gy = item.gy,
+                        gz = item.gz,
+                        gravX = item.gravX,
+                        gravY = item.gravY,
+                        gravZ = item.gravZ,
+                        dtSeconds = item.dtSeconds,
+                        sessionKey = key,
+                    )
+                    sock.send(DatagramPacket(pkt, pkt.size, addr, cfg.udpPort))
+                }
+            } catch (_: Exception) {
+            } finally {
+                udpDrainScheduled.set(false)
+                // 防止刚设完 false 的窗口内有新帧写入未被消费
+                if (pendingImu.get() != null && udpDrainScheduled.compareAndSet(false, true)) {
+                    udpExecutor.execute { drainPendingUdp(cfg.udpPort, key) }
+                }
+            }
+        }
+    }
+
+    private fun drainPendingUdp(udpPort: Int, key: ByteArray) {
+        try {
+            while (true) {
+                val item = pendingImu.getAndSet(null) ?: break
+                val sock = udpSocket ?: continue
+                val addr = udpAddress ?: continue
+                udpSeqCounter += 1L
                 val pkt = ImuPacketCodec.packImuPacket(
-                    seq = seq,
-                    flags = flags,
-                    gx = gx,
-                    gy = gy,
-                    gz = gz,
-                    gravX = gravX,
-                    gravY = gravY,
-                    gravZ = gravZ,
-                    dtSeconds = dtSeconds,
+                    seq = udpSeqCounter,
+                    flags = item.flags,
+                    gx = item.gx,
+                    gy = item.gy,
+                    gz = item.gz,
+                    gravX = item.gravX,
+                    gravY = item.gravY,
+                    gravZ = item.gravZ,
+                    dtSeconds = item.dtSeconds,
                     sessionKey = key,
                 )
-                sock.send(DatagramPacket(pkt, pkt.size, addr, cfg.udpPort))
-            } catch (_: Exception) {
+                sock.send(DatagramPacket(pkt, pkt.size, addr, udpPort))
             }
+        } catch (_: Exception) {
+        } finally {
+            udpDrainScheduled.set(false)
         }
     }
 
