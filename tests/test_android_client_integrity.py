@@ -327,3 +327,10 @@ def test_android_aurora_and_tactile_ui_modules() -> None:
 
     assert "activeRepeatCancels" in main_kt
     assert "repeatCancelFns" in web_js
+
+    # 防呆：禁止在 Kotlin 代码中写未带 .toInt() 或 L 的 >= 0x80000000 颜色十六进制字面量（Kotlin 会推断为 Long）
+    unsigned_hex_pattern = re.compile(r"0x[89a-fA-F][0-9a-fA-F]{7}(?!\.toInt\(\)|L)")
+    for kt_path in KOTLIN_SRC_DIR.glob("*.kt"):
+        kt_text = kt_path.read_text(encoding="utf-8")
+        bad_matches = unsigned_hex_pattern.findall(kt_text)
+        assert not bad_matches, f"{kt_path.name} 包含未加 .toInt() 的高位十六进制字面量: {bad_matches}"

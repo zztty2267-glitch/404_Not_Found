@@ -199,7 +199,7 @@ class TactileWheelStripView @JvmOverloads constructor(
             0f,
             0f,
             h.toFloat(),
-            intArrayOf(0x99C8DCFA, 0x6669A6FF, 0x4446B8B0),
+            intArrayOf(0x99C8DCFA.toInt(), 0x6669A6FF, 0x4446B8B0),
             floatArrayOf(0f, 0.5f, 1f),
             Shader.TileMode.CLAMP,
         )

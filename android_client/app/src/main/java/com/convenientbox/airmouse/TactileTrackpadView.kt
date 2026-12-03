@@ -256,7 +256,7 @@ class TactileTrackpadView @JvmOverloads constructor(
             intArrayOf(
                 0x18FFFFFF,
                 0x5C6CA4F2,
-                0xCCE2EEFF,
+                0xCCE2EEFF.toInt(),
                 0x6646B8B0,
                 0x18FFFFFF,
                 0x486CA4F2,
