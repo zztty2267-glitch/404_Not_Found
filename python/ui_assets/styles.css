@@ -360,7 +360,7 @@ body {
   border-color: rgba(254, 202, 202, 0.55);
   box-shadow:
     inset 0 1px 1px rgba(254, 226, 226, 0.48),
-    0 6px 16px rgba(220, 38, 38, 0.36);
+    0 6px 14px rgba(0, 0, 0, 0.38);
 }
 
 #btn-win-max .icon-restore {
@@ -875,7 +875,7 @@ body {
   flex: 1;
   min-width: 0;
   height: 48px;
-  padding: 0 8px 0 12px;
+  padding: 4px 8px 4px 12px;
   border-radius: 14px;
   background: linear-gradient(
     165deg,
@@ -1952,7 +1952,7 @@ body {
 }
 
 .clip-kind {
-  font-size: 10.5px;
+  font-size: 11px;
   padding: 1px 6px;
   border-radius: 5px;
   background: rgba(59, 130, 246, 0.16);
@@ -2134,13 +2134,13 @@ body {
 .color-fmt-chip {
   position: relative;
   isolation: isolate;
-  height: 23px;
+  height: 24px;
   padding: 0 6px;
   border: none;
   border-radius: 6px;
   background: transparent;
   color: var(--text-secondary);
-  font-size: 10.5px;
+  font-size: 11px;
   text-align: left;
   white-space: nowrap;
   overflow: hidden;
@@ -2395,6 +2395,11 @@ body {
   color: var(--text-secondary);
   white-space: nowrap;
   margin-bottom: 5px;
+}
+
+.metric-label-row .mono {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
 }
 
 .meter-track {

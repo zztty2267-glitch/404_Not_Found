@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 顶部微光斜角边沿 -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="@color/border_bevel_top"
+                android:centerColor="@color/border_subtle"
+                android:endColor="@color/border_bevel_bottom" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+    <!-- 阳极氧化暗铝微渐变表面 -->
+    <item android:left="1dp" android:top="1dp" android:right="1dp" android:bottom="1dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#DB1B2332"
+                android:endColor="#DB101520" />
+            <corners android:radius="11dp" />
+        </shape>
+    </item>
+</layer-list>

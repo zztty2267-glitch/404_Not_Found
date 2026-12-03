@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 顶部冷银斜角受光边 -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#66B6D5FF"
+                android:centerColor="#386AA3FF"
+                android:endColor="#182B54A8" />
+            <corners android:radius="12dp" />
+        </shape>
+    </item>
+    <!-- 深海靛蓝阳极金属质感表面 -->
+    <item android:left="1dp" android:top="1dp" android:right="1dp" android:bottom="1dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#E824427A"
+                android:centerColor="#E81A3260"
+                android:endColor="#E8132549" />
+            <corners android:radius="11dp" />
+        </shape>
+    </item>
+</layer-list>

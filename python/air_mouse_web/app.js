@@ -2,6 +2,9 @@
   "use strict";
 
   const $ = (id) => document.getElementById(id);
+  const STORAGE_KEY_TOKEN = "cbox_airmouse_token";
+  const STORAGE_KEY_PREFS = "cbox_airmouse_prefs";
+  const repeatCancelFns = [];
 
   const state = {
     token: "",
@@ -13,9 +16,10 @@
     freeMode: false,
     clutchPressed: false,
     leftPressed: false,
+    rightPressed: false,
+    wasEmitting: false,
     realtimeIme: true,
     isComposing: false,
-    lastSentImeValue: "",
     httpsUrl: "",
     lastMotionTs: 0,
     lastImuEmitTs: 0,
@@ -24,16 +28,51 @@
     accumGz: 0,
     accumCount: 0,
     lastGrav: [0, 0, -9.8],
+    prefs: {
+      sensitivity: 950,
+      touch_sensitivity: 1.4,
+      invert_x: false,
+      invert_y: false,
+      free_mode: false,
+      realtimeIme: true,
+    },
   };
+
+  function loadLocalPrefs() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY_PREFS);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") {
+          Object.assign(state.prefs, parsed);
+        }
+      }
+    } catch (_) {}
+    state.freeMode = Boolean(state.prefs.free_mode);
+    state.realtimeIme = state.prefs.realtimeIme !== false;
+  }
+
+  function saveLocalPrefs() {
+    try {
+      localStorage.setItem(STORAGE_KEY_PREFS, JSON.stringify(state.prefs));
+    } catch (_) {}
+  }
 
   function resolveToken() {
     const params = new URLSearchParams(window.location.search);
     const fromQuery = params.get("token");
     if (fromQuery) {
-      sessionStorage.setItem("cbox_airmouse_token", fromQuery);
+      try {
+        localStorage.setItem(STORAGE_KEY_TOKEN, fromQuery);
+        sessionStorage.setItem(STORAGE_KEY_TOKEN, fromQuery);
+      } catch (_) {}
       return fromQuery;
     }
-    return sessionStorage.getItem("cbox_airmouse_token") || "";
+    try {
+      return localStorage.getItem(STORAGE_KEY_TOKEN) || sessionStorage.getItem(STORAGE_KEY_TOKEN) || "";
+    } catch (_) {
+      return "";
+    }
   }
 
   function setStatus(kind, text) {
@@ -50,6 +89,56 @@
     return true;
   }
 
+  function syncPrefsToServer() {
+    sendWs({
+      type: "config",
+      data: {
+        sensitivity: Number(state.prefs.sensitivity) || 950,
+        touch_sensitivity: Number(state.prefs.touch_sensitivity) || 1.4,
+        invert_x: Boolean(state.prefs.invert_x),
+        invert_y: Boolean(state.prefs.invert_y),
+        free_mode: Boolean(state.freeMode),
+      },
+    });
+  }
+
+  function releaseHeldControls() {
+    repeatCancelFns.forEach((fn) => fn());
+    let changed = false;
+    if (state.leftPressed) {
+      state.leftPressed = false;
+      $("btn-left").classList.remove("is-pressed");
+      sendWs({ type: "mouse_button", button: "left", action: "up" });
+      changed = true;
+    }
+    if (state.rightPressed) {
+      state.rightPressed = false;
+      $("btn-right").classList.remove("is-pressed");
+      sendWs({ type: "mouse_button", button: "right", action: "up" });
+      changed = true;
+    }
+    if (state.clutchPressed) {
+      state.clutchPressed = false;
+      changed = true;
+    }
+    if (state.wasEmitting) {
+      state.wasEmitting = false;
+      sendWs({
+        type: "imu",
+        gx: 0,
+        gy: 0,
+        gz: 0,
+        grav_x: state.lastGrav[0],
+        grav_y: state.lastGrav[1],
+        grav_z: state.lastGrav[2],
+        dt: 0.016,
+        clutch: false,
+        ios: /iPad|iPhone|iPod/.test(navigator.userAgent),
+      });
+    }
+    if (changed) refreshPadVisual();
+  }
+
   async function fetchServerMeta() {
     try {
       const resp = await fetch("/health");
@@ -58,7 +147,9 @@
       if (data && data.https_port && data.tls_enabled) {
         const host = window.location.hostname;
         const tok = encodeURIComponent(state.token);
-        state.httpsUrl = `https://${host}:${data.https_port}/?token=${tok}`;
+        const hp = data.http_port || window.location.port || 8764;
+        const up = data.udp_port || 8766;
+        state.httpsUrl = `https://${host}:${data.https_port}/?token=${tok}&hp=${hp}&up=${up}`;
         $("btn-go-https").href = state.httpsUrl;
       }
     } catch (_) {
@@ -67,6 +158,10 @@
   }
 
   function connectWs() {
+    if (!state.token) {
+      setStatus("err", "请重新扫码配对");
+      return;
+    }
     if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -79,28 +174,17 @@
     ws.onopen = () => {
       state.connected = true;
       state.reconnectAttempts = 0;
+      syncPrefsToServer();
       setStatus("ok", state.gyroEnabled ? "已连接 · 飞鼠" : "已连接 · 触控");
     };
 
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === "config" && msg.data) {
-          if (typeof msg.data.sensitivity === "number") {
-            $("range-sens").value = String(msg.data.sensitivity);
-            $("val-sens").textContent = String(msg.data.sensitivity);
-          }
-          if (typeof msg.data.touch_sensitivity === "number") {
-            $("range-touch").value = String(msg.data.touch_sensitivity);
-            $("val-touch").textContent = String(msg.data.touch_sensitivity);
-          }
-        }
-      } catch (_) {}
+    ws.onmessage = () => {
+      // 由手机端本地存储主导配置，连接建立时已向服务端同步
     };
 
     ws.onclose = (ev) => {
       state.connected = false;
-      state.ws = null;
+      if (state.ws === ws) state.ws = null;
       if (ev.code === 4003 || ev.code === 1008) {
         setStatus("err", "Token 失效，请重扫码");
         return;
@@ -144,15 +228,41 @@
     const rr = ev.rotationRate;
     if (!rr) return;
 
-    const deg2rad = Math.PI / 180.0;
-    const gx = (rr.beta || 0) * deg2rad;
-    const gy = (rr.gamma || 0) * deg2rad;
-    const gz = (rr.alpha || 0) * deg2rad;
-
     const grav = ev.accelerationIncludingGravity;
     if (grav && grav.x !== null && grav.y !== null && grav.z !== null) {
       state.lastGrav = [grav.x, grav.y, grav.z];
     }
+
+    const active = state.clutchPressed || state.freeMode || state.leftPressed;
+    const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
+    if (!active) {
+      if (state.wasEmitting) {
+        state.wasEmitting = false;
+        state.accumGx = 0;
+        state.accumGy = 0;
+        state.accumGz = 0;
+        state.accumCount = 0;
+        sendWs({
+          type: "imu",
+          gx: 0,
+          gy: 0,
+          gz: 0,
+          grav_x: state.lastGrav[0],
+          grav_y: state.lastGrav[1],
+          grav_z: state.lastGrav[2],
+          dt: 0.016,
+          clutch: false,
+          ios: isIos,
+        });
+      }
+      state.lastMotionTs = 0;
+      return;
+    }
+
+    const deg2rad = Math.PI / 180.0;
+    const gx = (rr.beta || 0) * deg2rad;
+    const gy = (rr.gamma || 0) * deg2rad;
+    const gz = (rr.alpha || 0) * deg2rad;
 
     state.accumGx += gx;
     state.accumGy += gy;
@@ -175,8 +285,7 @@
     state.accumGz = 0;
     state.accumCount = 0;
 
-    const active = state.clutchPressed || state.freeMode || state.leftPressed;
-    const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
+    state.wasEmitting = true;
     sendWs({
       type: "imu",
       gx: avgGx,
@@ -186,7 +295,7 @@
       grav_y: state.lastGrav[1],
       grav_z: state.lastGrav[2],
       dt: Math.min(0.1, Math.max(0.004, dt)),
-      clutch: active,
+      clutch: true,
       ios: isIos,
     });
   }
@@ -194,6 +303,7 @@
   async function toggleGyro() {
     if (state.gyroEnabled) {
       state.gyroEnabled = false;
+      state.wasEmitting = false;
       window.removeEventListener("devicemotion", handleDeviceMotion);
       $("btn-gyro").textContent = "开启陀螺仪";
       $("btn-gyro").classList.add("primary");
@@ -235,8 +345,6 @@
   function setupTouchPad() {
     const pad = $("touch-pad");
     let activePointerId = null;
-    let startX = 0;
-    let startY = 0;
     let lastX = 0;
     let lastY = 0;
     let startTime = 0;
@@ -247,8 +355,8 @@
       if (activePointerId !== null) return;
       activePointerId = ev.pointerId;
       pad.setPointerCapture(ev.pointerId);
-      startX = lastX = ev.clientX;
-      startY = lastY = ev.clientY;
+      lastX = ev.clientX;
+      lastY = ev.clientY;
       startTime = performance.now();
       movedDist = 0;
       state.clutchPressed = true;
@@ -275,7 +383,6 @@
       state.clutchPressed = false;
       const duration = performance.now() - startTime;
       const now = performance.now();
-      // 短促轻点且未明显滑动
       if (duration < 220 && movedDist < 10) {
         if (now - lastTapTime < 280) {
           sendWs({ type: "recenter" });
@@ -299,6 +406,7 @@
     let pointerId = null;
     let lastY = 0;
     let accum = 0;
+    let visualShift = 0;
 
     strip.addEventListener("pointerdown", (ev) => {
       pointerId = ev.pointerId;
@@ -313,6 +421,8 @@
       const dy = ev.clientY - lastY;
       lastY = ev.clientY;
       accum += dy;
+      visualShift = ((visualShift + dy * 0.5) % 10 + 10) % 10 - 5;
+      strip.style.setProperty("--wheel-shift", `${visualShift.toFixed(1)}px`);
       if (Math.abs(accum) >= 12) {
         const wheelDelta = Math.round(-accum * 5);
         accum = 0;
@@ -324,6 +434,7 @@
       if (ev.pointerId !== pointerId) return;
       pointerId = null;
       strip.classList.remove("is-live");
+      strip.style.setProperty("--wheel-shift", "0px");
     };
     strip.addEventListener("pointerup", release);
     strip.addEventListener("pointercancel", release);
@@ -341,6 +452,8 @@
       if (buttonName === "left") {
         state.leftPressed = true;
         refreshPadVisual();
+      } else if (buttonName === "right") {
+        state.rightPressed = true;
       }
       sendWs({ type: "mouse_button", button: buttonName, action: "down" });
     });
@@ -352,6 +465,8 @@
       if (buttonName === "left") {
         state.leftPressed = false;
         refreshPadVisual();
+      } else if (buttonName === "right") {
+        state.rightPressed = false;
       }
       sendWs({ type: "mouse_button", button: buttonName, action: "up" });
     };
@@ -363,22 +478,33 @@
   function setupImeBar() {
     const input = $("ime-input");
     const sendModeBtn = $("btn-send-mode");
+    const sendTextBtn = $("btn-send-text");
+
+    const syncSendDraftVisual = () => {
+      sendTextBtn.classList.toggle("has-draft", input.value.length > 0);
+    };
 
     const flushInputText = () => {
       const val = input.value;
       if (!val) return;
       sendWs({ type: "text", text: val });
       input.value = "";
-      state.lastSentImeValue = "";
+      syncSendDraftVisual();
     };
+
+    sendModeBtn.textContent = state.realtimeIme ? "实时" : "整句";
+    sendModeBtn.classList.toggle("is-active", !state.realtimeIme);
+    syncSendDraftVisual();
 
     sendModeBtn.addEventListener("click", () => {
       state.realtimeIme = !state.realtimeIme;
+      state.prefs.realtimeIme = state.realtimeIme;
+      saveLocalPrefs();
       sendModeBtn.textContent = state.realtimeIme ? "实时" : "整句";
       sendModeBtn.classList.toggle("is-active", !state.realtimeIme);
     });
 
-    $("btn-send-text").addEventListener("click", flushInputText);
+    sendTextBtn.addEventListener("click", flushInputText);
 
     input.addEventListener("compositionstart", () => {
       state.isComposing = true;
@@ -387,12 +513,15 @@
     input.addEventListener("compositionend", () => {
       state.isComposing = false;
       if (state.realtimeIme) {
-        // 微延时等待输入框值最终落定后发送
-        setTimeout(flushInputText, 0);
+        setTimeout(() => {
+          if (state.isComposing) return;
+          flushInputText();
+        }, 0);
       }
     });
 
     input.addEventListener("input", () => {
+      syncSendDraftVisual();
       if (!state.realtimeIme || state.isComposing) return;
       flushInputText();
     });
@@ -413,10 +542,24 @@
     });
   }
 
+  function applyPrefsToControls() {
+    $("range-sens").value = String(state.prefs.sensitivity);
+    $("val-sens").textContent = String(state.prefs.sensitivity);
+    $("range-touch").value = String(state.prefs.touch_sensitivity);
+    $("val-touch").textContent = String(state.prefs.touch_sensitivity);
+    $("chk-invert-x").checked = Boolean(state.prefs.invert_x);
+    $("chk-invert-y").checked = Boolean(state.prefs.invert_y);
+    $("btn-clutch-mode").classList.toggle("is-active", state.freeMode);
+    $("btn-clutch-mode").textContent = state.freeMode ? "常开中" : "离合模式";
+  }
+
   function setupUiControls() {
+    applyPrefsToControls();
     $("btn-gyro").addEventListener("click", toggleGyro);
     $("btn-clutch-mode").addEventListener("click", () => {
       state.freeMode = !state.freeMode;
+      state.prefs.free_mode = state.freeMode;
+      saveLocalPrefs();
       $("btn-clutch-mode").classList.toggle("is-active", state.freeMode);
       $("btn-clutch-mode").textContent = state.freeMode ? "常开中" : "离合模式";
       sendWs({ type: "config", data: { free_mode: state.freeMode } });
@@ -439,36 +582,108 @@
     $("btn-dismiss-setup").addEventListener("click", () => {
       $("setup-banner").hidden = true;
     });
+    $("btn-go-https").addEventListener("click", (ev) => {
+      if (state.httpsUrl) return;
+      ev.preventDefault();
+      const host = window.location.hostname;
+      const tok = encodeURIComponent(state.token);
+      const hp = window.location.port || 8764;
+      window.location.href = `https://${host}:8765/?token=${tok}&hp=${hp}&up=8766`;
+    });
 
     $("range-sens").addEventListener("input", (ev) => {
       const val = Number(ev.target.value);
+      state.prefs.sensitivity = val;
+      saveLocalPrefs();
       $("val-sens").textContent = String(val);
       sendWs({ type: "config", data: { sensitivity: val } });
     });
     $("range-touch").addEventListener("input", (ev) => {
       const val = Number(ev.target.value);
+      state.prefs.touch_sensitivity = val;
+      saveLocalPrefs();
       $("val-touch").textContent = String(val);
       sendWs({ type: "config", data: { touch_sensitivity: val } });
     });
     $("chk-invert-x").addEventListener("change", (ev) => {
-      sendWs({ type: "config", data: { invert_x: Boolean(ev.target.checked) } });
+      const checked = Boolean(ev.target.checked);
+      state.prefs.invert_x = checked;
+      saveLocalPrefs();
+      sendWs({ type: "config", data: { invert_x: checked } });
     });
     $("chk-invert-y").addEventListener("change", (ev) => {
-      sendWs({ type: "config", data: { invert_y: Boolean(ev.target.checked) } });
+      const checked = Boolean(ev.target.checked);
+      state.prefs.invert_y = checked;
+      saveLocalPrefs();
+      sendWs({ type: "config", data: { invert_y: checked } });
     });
 
+    const repeatableCombos = new Set(["backspace", "vol_down", "vol_up"]);
     document.querySelectorAll(".qk-btn").forEach((btn) => {
+      const combo = btn.getAttribute("data-combo");
+      if (!combo) return;
+      if (!repeatableCombos.has(combo)) {
+        btn.addEventListener("click", () => sendWs({ type: "key_combo", name: combo }));
+        return;
+      }
+      let delayTimer = null;
+      let repeatTimer = null;
+      let repeated = false;
+
+      const clearRepeat = () => {
+        if (delayTimer !== null) {
+          clearTimeout(delayTimer);
+          delayTimer = null;
+        }
+        if (repeatTimer !== null) {
+          clearInterval(repeatTimer);
+          repeatTimer = null;
+        }
+      };
+
+      btn.addEventListener("pointerdown", () => {
+        clearRepeat();
+        repeated = false;
+        delayTimer = setTimeout(() => {
+          repeated = true;
+          sendWs({ type: "key_combo", name: combo });
+          repeatTimer = setInterval(() => {
+            sendWs({ type: "key_combo", name: combo });
+          }, 75);
+        }, 360);
+      });
+      btn.addEventListener("pointerup", clearRepeat);
+      btn.addEventListener("pointercancel", clearRepeat);
+      btn.addEventListener("pointerleave", clearRepeat);
+      repeatCancelFns.push(clearRepeat);
+
       btn.addEventListener("click", () => {
-        const combo = btn.getAttribute("data-combo");
-        if (combo) sendWs({ type: "key_combo", name: combo });
+        if (repeated) {
+          repeated = false;
+          return;
+        }
+        sendWs({ type: "key_combo", name: combo });
       });
     });
 
     bindMouseButton($("btn-left"), "left");
     bindMouseButton($("btn-right"), "right");
+
+    // 切后台/锁屏/失焦时立即释放按键防卡死，切回前台断开时秒重连
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        releaseHeldControls();
+      } else if (!state.connected && state.token) {
+        state.reconnectAttempts = 0;
+        clearTimeout(state.reconnectTimer);
+        connectWs();
+      }
+    });
+    window.addEventListener("blur", releaseHeldControls);
   }
 
   function bootstrap() {
+    loadLocalPrefs();
     state.token = resolveToken();
     const isSetupPath = window.location.pathname === "/setup";
     if (isSetupPath || !window.isSecureContext) {
@@ -483,7 +698,6 @@
     fetchServerMeta();
     connectWs();
 
-    // 每 15 秒发送应用层心跳保活
     setInterval(() => {
       sendWs({ type: "ping" });
     }, 15000);

@@ -30,7 +30,8 @@ data class PairingConfig(
                     val token = obj.optString("token", "").trim()
                     val httpPort = obj.optInt("http_port", 8764)
                     val udpPort = obj.optInt("udp_port", 8766)
-                    if (ip.isEmpty() || token.isEmpty()) null
+                    if (ip.isEmpty() || token.isEmpty() || ip.any { it.isWhitespace() }) null
+                    else if (httpPort !in 1..65535 || udpPort !in 1..65535) null
                     else PairingConfig(ip = ip, httpPort = httpPort, udpPort = udpPort, token = token)
                 } catch (_: Exception) {
                     null

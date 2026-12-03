@@ -35,6 +35,7 @@ from air_mouse_engine import (  # noqa: E402
     FLAG_CLUTCH_ACTIVE,
     FLAG_FREE_MODE,
     FLAG_IOS_COORD,
+    VALID_MOUSE_BUTTONS,
     AirMouseConfig,
     AirMouseProcessor,
     unpack_and_verify_imu_packet,
@@ -48,6 +49,10 @@ from win_input import WinInputInjector  # noqa: E402
 WEB_ROOT = _THIS_DIR / "air_mouse_web"
 DEFAULT_CERT_DIR = toolbox_core.LOGS_DIR / "air_mouse_certs"
 RUNTIME_META_FILE = toolbox_core.LOGS_DIR / "air_mouse_runtime.json"
+
+MAX_WS_CLIENTS = 8
+MAX_WS_MSG_BYTES = 65536
+MAX_TEXT_LEN = 4096
 
 
 def build_qr_data_uri(content: str, *, box_size: int = 6, border: int = 2) -> str:
@@ -82,9 +87,10 @@ def render_qr_ascii(content: str) -> str:
 
 
 def build_config_from_dict(raw_cfg: dict[str, Any]) -> AirMouseConfig:
-    """从 ConvenientBox 全局配置中提取 AirMouseConfig 实例。"""
+    """从 ConvenientBox 全局配置中提取经过有限性与范围钳位后的 AirMouseConfig 实例。"""
     am = raw_cfg.get("air_mouse", {}) if isinstance(raw_cfg, dict) else {}
-    cfg = AirMouseConfig()
+    proc = AirMouseProcessor(AirMouseConfig())
+    updates: dict[str, float | bool] = {}
     float_fields = (
         "sensitivity",
         "min_cutoff",
@@ -105,13 +111,15 @@ def build_config_from_dict(raw_cfg: dict[str, Any]) -> AirMouseConfig:
     for field_name in float_fields:
         if field_name in am:
             try:
-                setattr(cfg, field_name, float(am[field_name]))
+                updates[field_name] = float(am[field_name])
             except (ValueError, TypeError):
                 pass
     for bool_name in ("invert_x", "invert_y", "free_mode"):
         if bool_name in am:
-            setattr(cfg, bool_name, bool(am[bool_name]))
-    return cfg
+            updates[bool_name] = bool(am[bool_name])
+    if updates:
+        proc.update_config(**updates)
+    return proc.config
 
 
 class _UdpImuProtocol(asyncio.DatagramProtocol):
@@ -228,7 +236,11 @@ class AirMouseService:
             body=target.read_bytes(),
             content_type=content_type,
             charset="utf-8",
-            headers={"Cache-Control": "no-store"},
+            headers={
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-Frame-Options": "DENY",
+            },
         )
 
     async def _handle_index(self, _request: web.Request) -> web.Response:
@@ -270,8 +282,10 @@ class AirMouseService:
         client_token = request.query.get("token", "")
         if not client_token or not hmac.compare_digest(client_token, self.token):
             return web.Response(status=403, text="Forbidden: invalid token")
+        if len(self._active_ws) >= MAX_WS_CLIENTS:
+            return web.Response(status=429, text="Too Many Clients")
 
-        ws = web.WebSocketResponse(heartbeat=20.0)
+        ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=MAX_WS_MSG_BYTES)
         await ws.prepare(request)
         self._active_ws.add(ws)
         if self._udp_protocol is not None:
@@ -294,7 +308,11 @@ class AirMouseService:
             )
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
-                    await self._dispatch_ws_message(ws, msg.data)
+                    try:
+                        await self._dispatch_ws_message(ws, msg.data)
+                    except Exception:
+                        # 保护性捕获（如焦点处于安全桌面时 Win32 调用偶发失败），不中断会话
+                        pass
                 elif msg.type == WSMsgType.ERROR:
                     break
         finally:
@@ -337,11 +355,9 @@ class AirMouseService:
 
         if msg_type == "touch_move":
             try:
-                dx, dy = self.processor.process_touchpad(
-                    float(payload.get("dx", 0.0)),
-                    float(payload.get("dy", 0.0)),
-                    now=now,
-                )
+                raw_dx = max(-800.0, min(800.0, float(payload.get("dx", 0.0))))
+                raw_dy = max(-800.0, min(800.0, float(payload.get("dy", 0.0))))
+                dx, dy = self.processor.process_touchpad(raw_dx, raw_dy, now=now)
             except (ValueError, TypeError):
                 return
             if dx or dy:
@@ -349,8 +365,15 @@ class AirMouseService:
             return
 
         if msg_type == "mouse_button":
-            button = str(payload.get("button", "left")).lower()
-            action = str(payload.get("action", "click")).lower()
+            button = str(payload.get("button", "left")).strip().lower()
+            action = str(payload.get("action", "click")).strip().lower()
+            if button not in VALID_MOUSE_BUTTONS or action not in (
+                "down",
+                "up",
+                "click",
+                "double_click",
+            ):
+                return
             try:
                 if action == "down":
                     back_dx, back_dy = self.processor.on_button_down(button, now=now)
@@ -372,8 +395,8 @@ class AirMouseService:
 
         if msg_type == "wheel":
             try:
-                dy = int(payload.get("dy", 0))
-                dx = int(payload.get("dx", 0))
+                dy = max(-2400, min(2400, int(payload.get("dy", 0))))
+                dx = max(-2400, min(2400, int(payload.get("dx", 0))))
             except (ValueError, TypeError):
                 return
             if dy or dx:
@@ -383,7 +406,7 @@ class AirMouseService:
         if msg_type == "text":
             text = str(payload.get("text", ""))
             if text:
-                self.injector.send_text(text)
+                self.injector.send_text(text[:MAX_TEXT_LEN])
             return
 
         if msg_type == "key_combo":
@@ -492,30 +515,37 @@ class AirMouseService:
         self._runner = web.AppRunner(self._app, access_log=None)
         await self._runner.setup()
 
-        http_site = web.TCPSite(self._runner, self.host, self.requested_http_port)
-        await http_site.start()
-        if http_site._server and http_site._server.sockets:
-            self.bound_http_port = int(http_site._server.sockets[0].getsockname()[1])
+        try:
+            http_site = web.TCPSite(self._runner, self.host, self.requested_http_port)
+            await http_site.start()
+            if http_site._server and http_site._server.sockets:
+                self.bound_http_port = int(http_site._server.sockets[0].getsockname()[1])
 
-        if self.cert_bundle is not None:
-            ssl_ctx = self.cert_bundle.build_ssl_context()
-            https_site = web.TCPSite(
-                self._runner, self.host, self.requested_https_port, ssl_context=ssl_ctx
+            if self.cert_bundle is not None:
+                ssl_ctx = self.cert_bundle.build_ssl_context()
+                https_site = web.TCPSite(
+                    self._runner, self.host, self.requested_https_port, ssl_context=ssl_ctx
+                )
+                await https_site.start()
+                if https_site._server and https_site._server.sockets:
+                    self.bound_https_port = int(https_site._server.sockets[0].getsockname()[1])
+
+            loop = asyncio.get_running_loop()
+            transport, protocol = await loop.create_datagram_endpoint(
+                lambda: _UdpImuProtocol(self),
+                local_addr=(self.host, self.requested_udp_port),
             )
-            await https_site.start()
-            if https_site._server and https_site._server.sockets:
-                self.bound_https_port = int(https_site._server.sockets[0].getsockname()[1])
-
-        loop = asyncio.get_running_loop()
-        transport, protocol = await loop.create_datagram_endpoint(
-            lambda: _UdpImuProtocol(self),
-            local_addr=(self.host, self.requested_udp_port),
-        )
-        self._udp_transport = transport
-        self._udp_protocol = protocol if isinstance(protocol, _UdpImuProtocol) else None
-        sockname = transport.get_extra_info("sockname")
-        if sockname:
-            self.bound_udp_port = int(sockname[1])
+            self._udp_transport = transport
+            self._udp_protocol = protocol if isinstance(protocol, _UdpImuProtocol) else None
+            sockname = transport.get_extra_info("sockname")
+            if sockname:
+                self.bound_udp_port = int(sockname[1])
+        except OSError as exc:
+            await self.stop()
+            raise OSError(
+                f"空中飞鼠端口绑定失败 ({exc})，请检查端口 "
+                f"{self.requested_http_port}/{self.requested_https_port}/{self.requested_udp_port} 是否被占用"
+            ) from exc
 
         self._write_runtime_files()
         return self.build_runtime_metadata()
@@ -546,13 +576,13 @@ async def _run_watch_loop(service: AirMouseService) -> None:
     loop = asyncio.get_running_loop()
 
     def _request_stop(*_args: Any) -> None:
-        stop_event.set()
+        loop.call_soon_threadsafe(stop_event.set)
 
     for sig_name in ("SIGINT", "SIGTERM"):
         sig = getattr(signal, sig_name, None)
         if sig is not None:
             try:
-                loop.add_signal_handler(sig, _request_stop)
+                loop.add_signal_handler(sig, stop_event.set)
             except (NotImplementedError, ValueError):
                 signal.signal(sig, _request_stop)
 

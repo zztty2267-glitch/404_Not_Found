@@ -276,9 +276,19 @@ def read_watcher_status(
     return False, None
 
 
-def stop_watcher_by_pid(key: str, *, pid_file: Path | None = None) -> bool:
-    """通过共享 PID 文件安全终止外部或本面板拉起的后台守护进程。"""
+def stop_watcher_by_pid(
+    key: str,
+    *,
+    pid_file: Path | None = None,
+    runtime_file: Path | None = None,
+) -> bool:
+    """通过共享 PID 文件（必要时兜底运行时元数据）安全终止后台守护进程。"""
     active, pid = read_watcher_status(key, pid_file=pid_file)
+    if (not active or pid is None) and key == "air_mouse":
+        rt_meta = read_air_mouse_runtime(runtime_file=runtime_file)
+        if rt_meta is not None:
+            pid = int(rt_meta["pid"])
+            active = True
     if not active or pid is None:
         return False
     if os.name == "nt":
@@ -304,6 +314,15 @@ def stop_watcher_by_pid(key: str, *, pid_file: Path | None = None) -> bool:
         except OSError:
             return False
     clear_watcher_pid(key, pid=pid, pid_file=pid_file)
+    if key == "air_mouse":
+        rt_target = runtime_file or AIR_MOUSE_RUNTIME_FILE
+        if rt_target.is_file():
+            try:
+                rt_data = json.loads(rt_target.read_text(encoding="utf-8-sig"))
+                if int(rt_data.get("pid", 0)) == int(pid) or not _is_pid_running(int(rt_data.get("pid", 0))):
+                    rt_target.unlink(missing_ok=True)
+            except (json.JSONDecodeError, OSError, ValueError, TypeError):
+                rt_target.unlink(missing_ok=True)
     return True
 
 

@@ -47,7 +47,7 @@
         id="ime-input"
         class="ime-input"
         type="text"
-        placeholder="点此打字或语音输入中文，自动/一键上屏..."
+        placeholder="输入或语音直传电脑"
         autocomplete="off"
         autocorrect="off"
         spellcheck="false"
@@ -56,16 +56,30 @@
       <button class="send-btn" id="btn-send-text" type="button">发送</button>
     </div>
 
-    <!-- 横向常用 PC 快捷键栏 -->
+    <!-- 横向常用 PC 快捷键栏（编辑 / 系统 / 媒体三组分隔） -->
     <div class="quick-keys" id="quick-keys">
-      <button class="qk-btn" data-combo="backspace" type="button">⌫ 退格</button>
-      <button class="qk-btn" data-combo="enter" type="button">↵ 回车</button>
+      <button class="qk-btn" data-combo="backspace" type="button">
+        <svg class="qk-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 6H9.5a2 2 0 0 0-1.48.66L3 12l5.02 5.34A2 2 0 0 0 9.5 18H21a1.5 1.5 0 0 0 1.5-1.5v-9A1.5 1.5 0 0 0 21 6Z" />
+          <path d="m17 9.5-5 5M12 9.5l5 5" />
+        </svg>
+        <span>退格</span>
+      </button>
+      <button class="qk-btn" data-combo="enter" type="button">
+        <svg class="qk-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M19 5v7a3 3 0 0 1-3 3H5" />
+          <path d="m9 11-4 4 4 4" />
+        </svg>
+        <span>回车</span>
+      </button>
       <button class="qk-btn" data-combo="esc" type="button">Esc</button>
       <button class="qk-btn" data-combo="ctrl+c" type="button">复制</button>
       <button class="qk-btn" data-combo="ctrl+v" type="button">粘贴</button>
       <button class="qk-btn" data-combo="ctrl+z" type="button">撤销</button>
+      <span class="qk-sep" aria-hidden="true"></span>
       <button class="qk-btn" data-combo="alt+tab" type="button">切窗</button>
       <button class="qk-btn" data-combo="win+d" type="button">桌面</button>
+      <span class="qk-sep" aria-hidden="true"></span>
       <button class="qk-btn" data-combo="vol_down" type="button">音量-</button>
       <button class="qk-btn" data-combo="vol_up" type="button">音量+</button>
       <button class="qk-btn" data-combo="media_play" type="button">播放/停</button>
@@ -101,10 +115,18 @@
           未开启陀螺仪时可直接当触控板滑动 · 轻点左键 · 双击屏幕归中
         </div>
       </div>
-      <div class="wheel-strip" id="wheel-strip">
-        <span>▲</span>
-        <span>滚<br />轮</span>
-        <span>▼</span>
+      <div class="wheel-strip" id="wheel-strip" aria-label="鼠标滚轮条">
+        <svg class="wheel-arrow" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4 10 4-4 4 4" />
+        </svg>
+        <div class="wheel-notches" aria-hidden="true">
+          <span></span><span></span><span></span><span></span><span></span>
+          <span class="mid"></span>
+          <span></span><span></span><span></span><span></span><span></span>
+        </div>
+        <svg class="wheel-arrow" width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="m4 6 4 4 4-4" />
+        </svg>
       </div>
     </main>
 

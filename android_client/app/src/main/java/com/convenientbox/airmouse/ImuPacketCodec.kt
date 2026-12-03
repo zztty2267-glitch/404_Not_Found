@@ -55,8 +55,10 @@ object ImuPacketCodec {
         return full.copyOfRange(0, 8)
     }
 
+    private fun finiteOrZero(v: Float): Float = if (v.isFinite()) v else 0f
+
     /**
-     * 打包 39 字节 UDP IMU 数据帧。
+     * 打包 39 字节 UDP IMU 数据帧（对传感器 NaN/Inf 做安全兜底，永不抛异常）。
      */
     fun packImuPacket(
         seq: Long,
@@ -70,16 +72,17 @@ object ImuPacketCodec {
         dtSeconds: Double,
         sessionKey: ByteArray,
     ): ByteArray {
-        val dt100us = (dtSeconds * 10000.0).roundToInt().coerceIn(1, 65535)
+        val safeDt = if (dtSeconds.isFinite()) dtSeconds else 0.0083
+        val dt100us = (safeDt * 10000.0).roundToInt().coerceIn(1, 65535)
         val bodyBuf = ByteBuffer.allocate(BODY_SIZE).order(ByteOrder.LITTLE_ENDIAN)
         bodyBuf.putInt((seq and 0xFFFFFFFFL).toInt())
         bodyBuf.put((flags and 0xFF).toByte())
-        bodyBuf.putFloat(gx)
-        bodyBuf.putFloat(gy)
-        bodyBuf.putFloat(gz)
-        bodyBuf.putFloat(gravX)
-        bodyBuf.putFloat(gravY)
-        bodyBuf.putFloat(gravZ)
+        bodyBuf.putFloat(finiteOrZero(gx))
+        bodyBuf.putFloat(finiteOrZero(gy))
+        bodyBuf.putFloat(finiteOrZero(gz))
+        bodyBuf.putFloat(finiteOrZero(gravX))
+        bodyBuf.putFloat(finiteOrZero(gravY))
+        bodyBuf.putFloat(finiteOrZero(gravZ))
         bodyBuf.putShort((dt100us and 0xFFFF).toShort())
 
         val body = bodyBuf.array()

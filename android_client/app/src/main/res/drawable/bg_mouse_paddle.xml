@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 外缘顶部微受光斜角边框 -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#36D8E8FF"
+                android:centerColor="@color/border_subtle"
+                android:endColor="@color/border_bevel_bottom" />
+            <corners android:radius="16dp" />
+        </shape>
+    </item>
+    <!-- 深邃磨砂暗铝拨片基底 -->
+    <item android:left="1dp" android:top="1dp" android:right="1dp" android:bottom="1dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#DE171F2D"
+                android:centerColor="#DE111722"
+                android:endColor="#DE0C1018" />
+            <corners android:radius="15dp" />
+        </shape>
+    </item>
+    <!-- 顶部居中极细冷银反光倒角线 -->
+    <item android:left="26dp" android:top="1dp" android:right="26dp" android:height="1dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="0"
+                android:startColor="#00FFFFFF"
+                android:centerColor="#45DCEAFE"
+                android:endColor="#00FFFFFF" />
+        </shape>
+    </item>
+</layer-list>

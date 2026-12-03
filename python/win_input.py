@@ -181,6 +181,8 @@ def enable_per_monitor_dpi_awareness() -> bool:
         return False
     try:
         user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
         ok = bool(user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)))
         if ok:
@@ -293,6 +295,8 @@ class WinInputInjector:
         self._lock = threading.Lock()
         self._pressed_buttons: set[str] = set()
         self._uia_sock: socket.socket | None = None
+        self._clipboard_paste_gen = 0
+        self._clipboard_restore_delay = 0.085
         if send_fn is None:
             enable_per_monitor_dpi_awareness()
 
@@ -436,6 +440,8 @@ class WinInputInjector:
         with self._lock:
             items: list[INPUT] = []
             if act == "down":
+                if btn in self._pressed_buttons:
+                    return
                 self._pressed_buttons.add(btn)
                 inp = INPUT(type=INPUT_MOUSE)
                 inp.mi = MOUSEINPUT(dwFlags=down_flag)
@@ -499,8 +505,8 @@ class WinInputInjector:
         """将任意中文/英文/Emoji 文本注入到当前焦点窗口。"""
         if not text:
             return
-        # 短句无换行/制表符：直接用 KEYEVENTF_UNICODE 原子提交，不污染剪贴板
-        if len(text) <= 15 and "\n" not in text and "\r" not in text and "\t" not in text:
+        # 常规短句/语音结果（<=80 字无换行/制表符）：直接用 KEYEVENTF_UNICODE 原子提交，不碰用户剪贴板
+        if len(text) <= 80 and "\n" not in text and "\r" not in text and "\t" not in text:
             items = encode_unicode_inputs(text)
             with self._lock:
                 self._emit_inputs(items, {"op": "text", "text": text})
@@ -515,7 +521,11 @@ class WinInputInjector:
                 self._emit_inputs(items, {"op": "text", "text": text})
 
     def _paste_via_clipboard(self, text: str) -> None:
-        """剪贴板原子粘贴兜底：备份原纯文本剪贴板并在粘贴后延时恢复。"""
+        """剪贴板原子粘贴兜底：带并发代次保护，避免连续长文本粘贴时被前一次恢复覆盖。"""
+        with self._lock:
+            self._clipboard_paste_gen += 1
+            my_gen = self._clipboard_paste_gen
+
         prev_text = self._get_clipboard_text()
         if not self._set_clipboard_text(text):
             items = encode_unicode_inputs(text)
@@ -529,17 +539,30 @@ class WinInputInjector:
 
         if prev_text is not None:
             def _restore() -> None:
-                time.sleep(0.085)
+                time.sleep(self._clipboard_restore_delay)
+                with self._lock:
+                    if self._clipboard_paste_gen != my_gen:
+                        return
                 self._set_clipboard_text(prev_text)
 
             threading.Thread(target=_restore, daemon=True).start()
+
+    @staticmethod
+    def _open_clipboard_with_retry(u32: Any, retries: int = 5) -> bool:
+        """短重试打开剪贴板，避免与后台剪贴板监听工具瞬间撞锁。"""
+        for idx in range(max(1, retries)):
+            if u32.OpenClipboard(None):
+                return True
+            if idx + 1 < retries:
+                time.sleep(0.015)
+        return False
 
     @staticmethod
     def _get_clipboard_text() -> str | None:
         if os.name != "nt":
             return None
         k32, u32 = WinInputInjector._configure_clipboard_apis()
-        if not u32.OpenClipboard(None):
+        if not WinInputInjector._open_clipboard_with_retry(u32):
             return None
         try:
             handle = u32.GetClipboardData(CF_UNICODETEXT)
@@ -563,7 +586,7 @@ class WinInputInjector:
             return False
         k32, u32 = WinInputInjector._configure_clipboard_apis()
         raw = text.encode("utf-16-le") + b"\x00\x00"
-        if not u32.OpenClipboard(None):
+        if not WinInputInjector._open_clipboard_with_retry(u32):
             return False
         try:
             u32.EmptyClipboard()

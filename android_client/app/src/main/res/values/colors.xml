@@ -1,15 +1,37 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="bg_root">#07090D</color>
-    <color name="bg_surface">#11151D</color>
-    <color name="bg_surface_elevated">#19202C</color>
-    <color name="border_subtle">#1AFFFFFF</color>
-    <color name="text_primary">#EEF2F7</color>
-    <color name="text_secondary">#8B98AB</color>
-    <color name="accent_blue">#4C8DFF</color>
-    <color name="accent_blue_soft">#2E4C8DFF</color>
-    <color name="status_ok">#34D399</color>
-    <color name="status_warn">#FBBF24</color>
-    <color name="status_err">#F87171</color>
-    <color name="launcher_bg">#0B1020</color>
+    <!-- 曜石金属 × 低调冷银/冰青 设计令牌（全文本色阶满足 WCAG AA >= 4.5:1） -->
+    <color name="bg_root">#05070B</color>
+    <color name="bg_surface">#CC0D121B</color>
+    <color name="bg_surface_solid">#0E131D</color>
+    <color name="bg_surface_elevated">#D9151C29</color>
+    <color name="bg_input">#CC080C13</color>
+    <color name="bg_trackpad">#B8080C14</color>
+
+    <color name="border_subtle">#16FFFFFF</color>
+    <color name="border_bevel_top">#2EFFFFFF</color>
+    <color name="border_bevel_bottom">#08FFFFFF</color>
+    <color name="border_active">#668CB8F2</color>
+    <color name="divider_subtle">#24FFFFFF</color>
+
+    <color name="text_primary">#EEF3F9</color>
+    <color name="text_secondary">#9BA8BD</color>
+    <color name="text_muted">#8594AA</color>
+
+    <color name="accent_silver">#C8DCFA</color>
+    <color name="accent_blue">#3B6FD4</color>
+    <color name="accent_blue_deep">#1A3366</color>
+    <color name="accent_blue_soft">#243B6FD4</color>
+    <color name="accent_teal">#46B8B0</color>
+
+    <color name="status_ok">#46C9A7</color>
+    <color name="status_warn">#E5B55C</color>
+    <color name="status_err">#E56B73</color>
+
+    <color name="switch_track_off">#1E2635</color>
+    <color name="switch_track_on">#2A4D8F</color>
+    <color name="switch_thumb_off">#9BA8BD</color>
+    <color name="switch_thumb_on">#DCEAFE</color>
+
+    <color name="launcher_bg">#080C16</color>
 </resources>

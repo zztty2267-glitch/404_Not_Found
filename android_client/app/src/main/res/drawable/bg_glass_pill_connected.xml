@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 外缘顶部微青翠冷银混合受光斜角边框 -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#4D6CD9BA"
+                android:centerColor="@color/border_subtle"
+                android:endColor="@color/border_bevel_bottom" />
+            <corners android:radius="999dp" />
+        </shape>
+    </item>
+    <!-- 内层深空曜石半透磨砂基底 -->
+    <item android:left="1dp" android:top="1dp" android:right="1dp" android:bottom="1dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#DB121D27"
+                android:endColor="#CC0B1018" />
+            <corners android:radius="999dp" />
+        </shape>
+    </item>
+</layer-list>

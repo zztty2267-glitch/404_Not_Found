@@ -68,5 +68,33 @@ class ImuPacketCodecTest {
         assertEquals("xyz", fromJson.token)
 
         assertNull(PairingConfig.parseFromQr("https://192.168.1.1/no_token"))
+        // 对抗性校验：JSON 中端口越界必须被拒绝
+        assertNull(
+            PairingConfig.parseFromQr(
+                """{"v":1,"ip":"10.0.0.12","http_port":99999,"udp_port":8766,"token":"xyz"}"""
+            )
+        )
+    }
+
+    @Test
+    fun packSanitizesNonFiniteValues() {
+        val key = ImuPacketCodec.deriveSessionKey("demo-token-2026")
+        val packet = ImuPacketCodec.packImuPacket(
+            seq = 1L,
+            flags = 0,
+            gx = Float.NaN,
+            gy = Float.POSITIVE_INFINITY,
+            gz = 0.1f,
+            gravX = Float.NEGATIVE_INFINITY,
+            gravY = 9.8f,
+            gravZ = 0.0f,
+            dtSeconds = Double.NaN,
+            sessionKey = key,
+        )
+        assertEquals(39, packet.size)
+        val unpacked = ImuPacketCodec.verifyAndUnpack(packet, key)
+        assertNotNull(unpacked)
+        assertEquals(0f, unpacked!!.gx, 1e-6f)
+        assertEquals(0f, unpacked.gy, 1e-6f)
     }
 }

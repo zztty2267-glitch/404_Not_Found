@@ -81,8 +81,9 @@ def test_android_xml_syntax_and_resource_closure() -> None:
             elif kind == "xml":
                 assert target in defined_xmls, f"{xml_path.name} 引用了未定义的 xml: {target}"
 
-    # 3. 扫描 Kotlin 源码中的 R.color.* / R.string.* / R.drawable.* 引用
-    kt_ref_pattern = re.compile(r"\bR\.(color|string|drawable)\.([A-Za-z0-9_]+)")
+    # 3. 扫描 Kotlin 源码中的 R.color.* / R.string.* / R.drawable.* / R.style.* 引用
+    kt_ref_pattern = re.compile(r"\bR\.(color|string|drawable|style)\.([A-Za-z0-9_]+)")
+    defined_styles_underscore = {s.replace(".", "_") for s in defined_styles}
     for kt_path in KOTLIN_SRC_DIR.glob("*.kt"):
         kt_text = kt_path.read_text(encoding="utf-8")
         for kind, target in kt_ref_pattern.findall(kt_text):
@@ -92,6 +93,8 @@ def test_android_xml_syntax_and_resource_closure() -> None:
                 assert target in defined_strings, f"{kt_path.name} 引用了未定义的 R.string.{target}"
             elif kind == "drawable":
                 assert target in defined_drawables, f"{kt_path.name} 引用了未定义的 R.drawable.{target}"
+            elif kind == "style":
+                assert target in defined_styles_underscore, f"{kt_path.name} 引用了未定义的 R.style.{target}"
 
 
 def test_main_activity_view_binding_ids_exist_in_layout() -> None:
@@ -228,3 +231,99 @@ def test_github_workflow_and_build_script_exist() -> None:
 
     layout_text = (RES_DIR / "layout" / "activity_main.xml").read_text(encoding="utf-8")
     assert "textMultiLine" not in layout_text
+
+    client_kt = (KOTLIN_SRC_DIR / "AirMouseClient.kt").read_text(encoding="utf-8")
+    assert "recreateUdpSocket" in client_kt
+    assert "connectionEpoch" in client_kt
+    assert "reconnectIfNeeded" in client_kt
+
+    sensor_kt = (KOTLIN_SRC_DIR / "ImuSensorController.kt").read_text(encoding="utf-8")
+    assert "hasGravitySample" in sensor_kt
+
+    main_kt = (KOTLIN_SRC_DIR / "MainActivity.kt").read_text(encoding="utf-8")
+    assert "onWindowFocusChanged" in main_kt
+    assert "syncClutchToSensor" in main_kt
+    assert "hideSoftInputFromWindow" in main_kt
+
+
+def test_android_aurora_and_tactile_ui_modules() -> None:
+    """校验重构后的曜石流光背景、光学触控舞台、棘轮滚轮与物理触觉模块完整且符合 AGSL 约束。"""
+    expected_modules = [
+        "AuroraSilkView.kt",
+        "TactileTrackpadView.kt",
+        "TactileWheelStripView.kt",
+        "TactileFeedbackHelper.kt",
+    ]
+    for mod in expected_modules:
+        assert (KOTLIN_SRC_DIR / mod).is_file(), f"缺少重构后的底层 UI 模块: {mod}"
+
+    aurora_kt = (KOTLIN_SRC_DIR / "AuroraSilkView.kt").read_text(encoding="utf-8")
+    assert "RuntimeShader" in aurora_kt
+    assert "Build.VERSION_CODES.TIRAMISU" in aurora_kt
+    assert "CanvasSilkRenderer" in aurora_kt
+    assert "half4 main(float2 fragCoord)" in aurora_kt
+    assert "float2x2" in aurora_kt
+    assert "mat2(" not in aurora_kt, "AGSL 禁用 mat2，必须使用 float2x2"
+
+    layout_text = (RES_DIR / "layout" / "activity_main.xml").read_text(encoding="utf-8")
+    custom_views = set(re.findall(r"com\.convenientbox\.airmouse\.([A-Za-z0-9_]+)", layout_text))
+    assert {"AuroraSilkView", "PcInputEditText", "TactileTrackpadView", "TactileWheelStripView"} <= custom_views
+    for cls_name in custom_views:
+        assert (KOTLIN_SRC_DIR / f"{cls_name}.kt").is_file(), f"布局引用了不存在的自定义 View: {cls_name}"
+
+    # Impeccable Critique 审查整改约束：无 Eyebrow Kicker、矢量图标替代 Unicode、无障碍描述齐全
+    assert "tv_pad_badge" not in layout_text, "不允许保留 Eyebrow Kicker 标签 tv_pad_badge"
+    assert "android:contentDescription=" in layout_text
+    assert "@drawable/ic_key_backspace" in layout_text
+    assert "@drawable/ic_key_enter" in layout_text
+
+    main_kt = (KOTLIN_SRC_DIR / "MainActivity.kt").read_text(encoding="utf-8")
+    assert "onBackPressedDispatcher" in main_kt
+    assert "Snackbar" in main_kt
+    assert "setOnShowListener" in main_kt
+
+    trackpad_kt = (KOTLIN_SRC_DIR / "TactileTrackpadView.kt").read_text(encoding="utf-8")
+    assert "LAYER_TYPE_HARDWARE" not in trackpad_kt, "禁止为透明大舞台分配额外离屏硬件纹理"
+
+    # Unslop 全局排版与精密动效约束：去 700 粗体、去半像素碎片字号、去轻浮过冲动画、去 Web 端 Unicode 假图标
+    assert 'android:textStyle="bold"' not in layout_text
+    for bad_sp in ("11.5sp", "12.5sp", "13.5sp", "14.5sp", "15.5sp"):
+        assert bad_sp not in layout_text, f"不允许使用碎片半像素字号: {bad_sp}"
+
+    tactile_kt = (KOTLIN_SRC_DIR / "TactileFeedbackHelper.kt").read_text(encoding="utf-8")
+    assert "OvershootInterpolator" not in tactile_kt
+
+    web_html = (PYTHON_DIR / "air_mouse_web" / "index.html").read_text(encoding="utf-8")
+    assert "⌫" not in web_html and "↵" not in web_html
+
+    # Polish 控件微交互质感断言：越界取消、长按连发、右键区分触感、飞轮余韵、状态胶囊与草稿联动
+    assert "scaledTouchSlop" in tactile_kt
+    assert "attachRepeatableKeyPhysics" in tactile_kt
+    assert "rightClickCrisp" in tactile_kt
+
+    wheel_kt = (KOTLIN_SRC_DIR / "TactileWheelStripView.kt").read_text(encoding="utf-8")
+    assert "coastVelocityPx" in wheel_kt
+    assert "pauseVisuals" in wheel_kt
+
+    assert "bg_glass_pill_connected" in main_kt
+    assert "doAfterTextChanged" in main_kt
+    assert "attachRepeatableKeyPhysics" in main_kt
+
+    web_js = (PYTHON_DIR / "air_mouse_web" / "app.js").read_text(encoding="utf-8")
+    assert "has-draft" in web_js
+    assert "--wheel-shift" in web_js
+
+    # 逻辑纠错、去冗余与防御性回归断言
+    aurora_kt = (KOTLIN_SRC_DIR / "AuroraSilkView.kt").read_text(encoding="utf-8")
+    assert "choreographerPosted" in aurora_kt
+    assert "fun isSystemAnimatorEnabled(" not in aurora_kt
+
+    assert "fun applyAlpha(" not in trackpad_kt
+    assert "fun lerpColor(" not in trackpad_kt
+    assert "fun lerpColor(" not in wheel_kt
+
+    sensor_kt = (KOTLIN_SRC_DIR / "ImuSensorController.kt").read_text(encoding="utf-8")
+    assert "as? SensorManager" in sensor_kt
+
+    assert "activeRepeatCancels" in main_kt
+    assert "repeatCancelFns" in web_js

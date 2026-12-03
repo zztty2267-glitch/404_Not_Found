@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 月光冰蓝流光描边 -->
+    <item>
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#CCE0EEFF"
+                android:centerColor="#8869A6FF"
+                android:endColor="#4446B8B0" />
+            <corners android:radius="16dp" />
+        </shape>
+    </item>
+    <!-- 深海冷蓝内发光按下态表面 -->
+    <item android:left="1.2dp" android:top="1.2dp" android:right="1.2dp" android:bottom="1.2dp">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="270"
+                android:startColor="#EB12203B"
+                android:centerColor="#EB172B50"
+                android:endColor="#EB1E3766" />
+            <corners android:radius="15dp" />
+        </shape>
+    </item>
+    <!-- 底部柔亮反射边 -->
+    <item android:left="20dp" android:right="20dp" android:bottom="1dp" android:height="1dp" android:gravity="bottom">
+        <shape android:shape="rectangle">
+            <gradient
+                android:angle="0"
+                android:startColor="#00FFFFFF"
+                android:centerColor="#669CC8FF"
+                android:endColor="#00FFFFFF" />
+        </shape>
+    </item>
+</layer-list>

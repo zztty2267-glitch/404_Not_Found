@@ -593,6 +593,14 @@ class ToolboxBackend(QObject):
                 if cleaned:
                     self.append_log(cleaned, "OK" if "已净化" in cleaned or "ok:" in cleaned else "INFO")
         proc.wait()
+        toolbox_core.clear_watcher_pid(key, pid=proc.pid)
+        if key == "air_mouse" and toolbox_core.AIR_MOUSE_RUNTIME_FILE.is_file():
+            try:
+                rt = json.loads(toolbox_core.AIR_MOUSE_RUNTIME_FILE.read_text(encoding="utf-8-sig"))
+                if int(rt.get("pid", 0)) == int(proc.pid):
+                    toolbox_core.AIR_MOUSE_RUNTIME_FILE.unlink(missing_ok=True)
+            except (json.JSONDecodeError, OSError, ValueError, TypeError):
+                pass
         self.watchers[key] = None
         self._external_watchers[key] = None
         self._emit_state()

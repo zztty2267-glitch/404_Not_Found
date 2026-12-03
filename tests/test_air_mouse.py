@@ -454,3 +454,276 @@ def test_air_mouse_server_end_to_end(tmp_path: Path) -> None:
             assert not (tmp_path / "watcher.json").exists()
 
     asyncio.run(_scenario())
+
+
+def test_clipboard_concurrent_paste_generation_and_open_retry() -> None:
+    """并发两次剪贴板粘贴时，仅最后一次代次恢复原剪贴板，且 OpenClipboard 撞锁可短重试恢复。"""
+    import time
+
+    clipboard_state = {"text": "原始内容"}
+    set_history: list[str] = []
+
+    injector = win_input.WinInputInjector(send_fn=lambda items: len(items))
+    injector._clipboard_restore_delay = 0.06
+    injector._get_clipboard_text = lambda: clipboard_state["text"]  # type: ignore[method-assign]
+
+    def _fake_set(val: str) -> bool:
+        clipboard_state["text"] = val
+        set_history.append(val)
+        return True
+
+    injector._set_clipboard_text = _fake_set  # type: ignore[method-assign]
+
+    # 连续两次长文本粘贴
+    injector._paste_via_clipboard("第一条长语音文本内容ABC")
+    time.sleep(0.015)
+    injector._paste_via_clipboard("第二条长语音文本内容XYZ")
+    time.sleep(0.12)
+
+    # 第一条的恢复线程必须被代数保护跳过，最后一次粘贴完成后剪贴板恢复为最初内容或第二条的备份
+    assert set_history[0] == "第一条长语音文本内容ABC"
+    assert set_history[1] == "第二条长语音文本内容XYZ"
+    assert len(set_history) == 3
+
+    # OpenClipboard 撞锁前两次失败、第三次成功应返回 True
+    class _FlakyU32:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def OpenClipboard(self, _hwnd: Any) -> bool:
+            self.calls += 1
+            return self.calls >= 3
+
+    u32_stub = _FlakyU32()
+    assert win_input.WinInputInjector._open_clipboard_with_retry(u32_stub, retries=5) is True
+    assert u32_stub.calls == 3
+
+
+def test_server_port_conflict_cleans_up_resources(tmp_path: Path) -> None:
+    """端口冲突导致启动失败时，必须回滚清理半初始化资源与运行时元数据。"""
+
+    async def _run() -> None:
+        occupier = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        occupier.bind(("127.0.0.1", 0))
+        occupier.listen(1)
+        busy_port = occupier.getsockname()[1]
+
+        srv = air_mouse_server.AirMouseService(
+            host="127.0.0.1",
+            http_port=busy_port,
+            https_port=0,
+            udp_port=0,
+            enable_tls=False,
+            cert_dir=tmp_path / "certs",
+            runtime_file=tmp_path / "runtime.json",
+            pid_file=tmp_path / "watcher.json",
+            injector=win_input.WinInputInjector(send_fn=lambda items: len(items)),
+            lan_ips=("127.0.0.1", ["127.0.0.1"]),
+        )
+        try:
+            with pytest.raises(OSError) as exc_info:
+                await srv.start()
+            assert "端口绑定失败" in str(exc_info.value)
+            assert srv._runner is None
+            assert srv._udp_transport is None
+            assert not (tmp_path / "runtime.json").exists()
+        finally:
+            occupier.close()
+
+    asyncio.run(_run())
+
+
+def test_web_client_hardening_guards() -> None:
+    """校验 iOS/Web 客户端包含省电按需推流、切后台释键与 localStorage 持久化。"""
+    app_js = (ROOT_DIR / "python" / "air_mouse_web" / "app.js").read_text(encoding="utf-8")
+    assert "localStorage" in app_js
+    assert "visibilitychange" in app_js
+    assert "releaseHeldControls" in app_js
+    assert "wasEmitting" in app_js
+    assert "syncPrefsToServer" in app_js
+
+
+def test_adversarial_security_and_state_invariants(tmp_path: Path) -> None:
+    """红队对抗性审计：验证 NaN/Inf 投毒免疫、非法按钮不锁死状态、跨行网关解析与短句直输。"""
+    # 1. NaN/Inf/零重力输入不能毒化滤波器或残差状态
+    proc = air_mouse_engine.AirMouseProcessor(
+        air_mouse_engine.AirMouseConfig(deadzone_rad=0.0, sensitivity=1000.0)
+    )
+    assert proc.process_imu(float("nan"), 0.0, 0.0, 0.0, 0.0, 9.8, 0.01, now=1.0) == (0, 0)
+    assert proc.process_imu(0.0, float("inf"), 0.0, 0.0, 0.0, 9.8, 0.01, now=1.01) == (0, 0)
+    assert proc.process_imu(0.0, 0.0, -0.8, 0.0, 0.0, 0.0, float("-inf"), now=1.02) == (0, 0)
+    assert proc.process_touchpad(float("nan"), 10.0, now=1.03) == (0, 0)
+    # 投毒后紧接着发送正常运动帧，必须精准响应且无 NaN 残留
+    dx, dy = proc.process_imu(0.0, 0.0, -1.0, 0.0, 0.0, 9.8, 0.02, now=1.04)
+    assert dx > 0 and dy == 0
+
+    # 2. 非法按钮名不得污染 _pressed_buttons，合法重复 down 幂等保护
+    assert proc.on_button_down("hack_btn", now=1.05) == (0, 0)
+    assert proc._pressed_buttons == set()
+    proc.on_button_down("left", now=1.06)
+    assert proc._pressed_buttons == {"left"}
+    assert proc.on_button_down("left", now=1.07) == (0, 0)  # 重复按下幂等
+
+    # 3. update_config 钳位越界/NaN 参数
+    proc.update_config(sensitivity=1e9, touch_sensitivity=float("nan"))
+    assert proc.config.sensitivity == 4000.0
+    assert proc.config.touch_sensitivity == 1.4
+
+    # 4. WinInputInjector 重复按下左键幂等 + 50 字语音短句不触发剪贴板粘贴
+    sent_batches: list[list[win_input.INPUT]] = []
+    inj = win_input.WinInputInjector(send_fn=lambda items: sent_batches.append(items) or len(items))
+    inj.mouse_button("left", "down")
+    inj.mouse_button("left", "down")
+    assert len(sent_batches) == 1
+    paste_called = {"flag": False}
+    inj._paste_via_clipboard = lambda _t: paste_called.__setitem__("flag", True)  # type: ignore[method-assign]
+    inj.send_text("今天下午三点在会议室讨论机械臂手机激光笔方案请准时参加谢谢" * 1)  # 30字 <= 80
+    assert paste_called["flag"] is False
+    assert len(sent_batches) == 2
+
+    # 5. ipconfig 跨行 IPv6+IPv4 网关与 0.0.0.0 无效占位区分
+    ipcfg = """
+Ethernet adapter 虚晃一枪:
+   IPv4 Address. . . . . . . . . . . : 10.10.10.2
+   Default Gateway . . . . . . . . . : 0.0.0.0
+
+Ethernet adapter RealEth:
+   IPv4 Address. . . . . . . . . . . : 192.168.50.88
+   Default Gateway . . . . . . . . . : fe80::1%12
+                                       192.168.50.1
+"""
+    ranked = air_mouse_tls.rank_windows_ipconfig_ips(ipcfg)
+    assert ranked[0] == "192.168.50.88"
+
+    # 6. WS 端到端对抗：发非法按钮、超大滚轮与超长文本不得崩溃或锁死离合
+    recorded: list[tuple[str, Any]] = []
+
+    class _SpyInj(win_input.WinInputInjector):
+        def __init__(self) -> None:
+            super().__init__(send_fn=lambda items: len(items))
+
+        def mouse_wheel(self, delta_y: int, delta_x: int = 0) -> None:
+            recorded.append(("wheel", delta_y))
+
+        def send_text(self, text: str) -> None:
+            recorded.append(("text_len", len(text)))
+
+    async def _ws_adversarial() -> None:
+        srv = air_mouse_server.AirMouseService(
+            host="127.0.0.1",
+            http_port=0,
+            https_port=0,
+            udp_port=0,
+            enable_tls=False,
+            cert_dir=tmp_path / "certs",
+            runtime_file=tmp_path / "rt.json",
+            pid_file=tmp_path / "pid.json",
+            token="adv-tok",
+            injector=_SpyInj(),
+            lan_ips=("127.0.0.1", ["127.0.0.1"]),
+        )
+        meta = await srv.start()
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.ws_connect(
+                    f"ws://127.0.0.1:{meta['http_port']}/ws?token=adv-tok"
+                ) as ws:
+                    _ = await ws.receive_json()
+                    await ws.send_json({"type": "mouse_button", "button": "bad_btn", "action": "down"})
+                    await ws.send_json({"type": "wheel", "dy": 999999, "dx": 0})
+                    await ws.send_json({"type": "text", "text": "A" * 10000})
+                    await ws.send_json({"type": "config", "data": {"sensitivity": 999999}})
+                    await ws.send_json({"type": "ping"})
+                    pong = await ws.receive_json()
+                    assert pong["type"] == "pong"
+            assert srv.processor._pressed_buttons == set()
+            assert srv.processor.config.sensitivity == 4000.0
+            assert ("wheel", 2400) in recorded
+            assert ("text_len", 4096) in recorded
+        finally:
+            await srv.stop()
+
+    asyncio.run(_ws_adversarial())
+
+
+def test_config_sanitization_ws_exception_resilience_and_runtime_cleanup(tmp_path: Path) -> None:
+    """校验配置文件越界钳位、安全桌面注入异常不断连、以及运行时元数据兜底清理。"""
+    import toolbox_core
+
+    # 1. 非法/越界配置加载必须钳位在安全区间
+    cfg = air_mouse_server.build_config_from_dict(
+        {
+            "air_mouse": {
+                "sensitivity": -500,
+                "touch_sensitivity": "not-a-number",
+                "min_cutoff": 999.0,
+                "beta": float("nan"),
+                "invert_x": True,
+            }
+        }
+    )
+    assert cfg.sensitivity == 100.0
+    assert cfg.touch_sensitivity == 1.4
+    assert cfg.min_cutoff == 10.0
+    assert cfg.beta == 0.02
+    assert cfg.invert_x is True
+
+    # 2. app.js 防御契约校验
+    app_js = (ROOT_DIR / "python" / "air_mouse_web" / "app.js").read_text(encoding="utf-8")
+    assert "if (state.isComposing) return;" in app_js
+    assert "btn-go-https" in app_js
+
+    # 3. 注入器抛出 RuntimeError（模拟 Secure Desktop）不得震断 WS 会话
+    class _CrashInj(win_input.WinInputInjector):
+        def __init__(self) -> None:
+            super().__init__(send_fn=lambda items: len(items))
+
+        def move_center(self) -> None:
+            raise RuntimeError("Secure Desktop blocked SendInput")
+
+    async def _ws_survives_error() -> None:
+        srv = air_mouse_server.AirMouseService(
+            host="127.0.0.1",
+            http_port=0,
+            https_port=0,
+            udp_port=0,
+            enable_tls=False,
+            cert_dir=tmp_path / "certs",
+            runtime_file=tmp_path / "rt.json",
+            pid_file=tmp_path / "pid.json",
+            token="res-tok",
+            injector=_CrashInj(),
+            lan_ips=("127.0.0.1", ["127.0.0.1"]),
+        )
+        meta = await srv.start()
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.ws_connect(
+                    f"ws://127.0.0.1:{meta['http_port']}/ws?token=res-tok"
+                ) as ws:
+                    _ = await ws.receive_json()
+                    await ws.send_json({"type": "recenter"})
+                    await ws.send_json({"type": "ping"})
+                    pong = await ws.receive_json()
+                    assert pong["type"] == "pong"
+        finally:
+            await srv.stop()
+
+    asyncio.run(_ws_survives_error())
+
+    # 4. 核验 stop_watcher_by_pid 在仅剩 runtime_file 时可兜底终止并清理元数据
+    import subprocess
+
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+    rt_file = tmp_path / "air_mouse_runtime.json"
+    pid_file = tmp_path / "watcher_air_mouse.json"
+    rt_file.write_text(json.dumps({"pid": proc.pid}), encoding="utf-8")
+    try:
+        stopped = toolbox_core.stop_watcher_by_pid(
+            "air_mouse", pid_file=pid_file, runtime_file=rt_file
+        )
+        assert stopped is True
+        assert not rt_file.exists()
+    finally:
+        if proc.poll() is None:
+            proc.kill()

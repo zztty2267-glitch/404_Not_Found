@@ -29,6 +29,21 @@ FLAG_CLUTCH_ACTIVE = 1 << 0
 FLAG_IOS_COORD = 1 << 1
 FLAG_FREE_MODE = 1 << 2
 
+VALID_MOUSE_BUTTONS = frozenset({"left", "right", "middle"})
+
+CONFIG_FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
+    "sensitivity": (100.0, 4000.0),
+    "touch_sensitivity": (0.1, 8.0),
+    "min_cutoff": (0.05, 10.0),
+    "beta": (0.0, 2.0),
+    "d_cutoff": (0.1, 10.0),
+    "deadzone_rad": (0.0, 0.5),
+    "click_freeze_ms": (0.0, 500.0),
+    "rollback_window_ms": (0.0, 150.0),
+    "drag_unlock_deg": (0.5, 20.0),
+    "release_damp_ms": (0.0, 200.0),
+}
+
 
 def _clamp(value: float, low: float, high: float) -> float:
     return low if value < low else (high if value > high else value)
@@ -70,21 +85,25 @@ class OneEuroFilter:
         self._dx_prev = 0.0
 
     def filter(self, value: float, dt: float) -> float:
-        """执行单步自适应滤波，dt 单位为秒。"""
-        dt_safe = _clamp(float(dt), 1e-4, 0.1)
+        """执行单步自适应滤波，dt 单位为秒（遇到 NaN/Inf 时保持上一帧稳态）。"""
+        val = float(value)
+        dt_val = float(dt)
+        if not (math.isfinite(val) and math.isfinite(dt_val)):
+            return self._x_prev
+        dt_safe = _clamp(dt_val, 1e-4, 0.1)
         if not self._initialized:
             self._initialized = True
-            self._x_prev = float(value)
+            self._x_prev = val
             self._dx_prev = 0.0
             return self._x_prev
 
-        dx = (float(value) - self._x_prev) / dt_safe
+        dx = (val - self._x_prev) / dt_safe
         a_d = self._alpha(dt_safe, self.d_cutoff)
         dx_hat = a_d * dx + (1.0 - a_d) * self._dx_prev
 
         cutoff = self.min_cutoff + self.beta * abs(dx_hat)
         a = self._alpha(dt_safe, cutoff)
-        x_hat = a * float(value) + (1.0 - a) * self._x_prev
+        x_hat = a * val + (1.0 - a) * self._x_prev
 
         self._x_prev = x_hat
         self._dx_prev = dx_hat
@@ -150,10 +169,20 @@ class AirMouseProcessor:
         self._damp_until = 0.0
 
     def update_config(self, **kwargs: float | bool) -> None:
-        """热更新配置参数并同步滤波器参数。"""
+        """热更新配置参数并做有限性与安全范围钳位，防止极端配置破坏手感。"""
         for key, value in kwargs.items():
-            if hasattr(self.config, key):
-                setattr(self.config, key, value)
+            if not hasattr(self.config, key):
+                continue
+            if isinstance(getattr(self.config, key), bool):
+                setattr(self.config, key, bool(value))
+            else:
+                fval = float(value)
+                if not math.isfinite(fval):
+                    continue
+                if key in CONFIG_FLOAT_BOUNDS:
+                    lo, hi = CONFIG_FLOAT_BOUNDS[key]
+                    fval = _clamp(fval, lo, hi)
+                setattr(self.config, key, fval)
         self._filter_yaw.min_cutoff = self.config.min_cutoff
         self._filter_yaw.beta = self.config.beta
         self._filter_yaw.d_cutoff = self.config.d_cutoff
@@ -278,6 +307,8 @@ class AirMouseProcessor:
         now: float | None = None,
     ) -> tuple[int, int]:
         """处理一帧 IMU 数据并返回需注入的整数像素增量 (dx, dy)。"""
+        if not all(math.isfinite(float(v)) for v in (gx, gy, gz, grav_x, grav_y, grav_z, dt)):
+            return (0, 0)
         ts = time.monotonic() if now is None else float(now)
         dt_safe = _clamp(float(dt), 1e-4, 0.1)
 
@@ -349,14 +380,18 @@ class AirMouseProcessor:
         now: float | None = None,
     ) -> tuple[int, int]:
         """处理触控板相对滑移（无陀螺仪时使用）。"""
+        fdx = float(dx)
+        fdy = float(dy)
+        if not (math.isfinite(fdx) and math.isfinite(fdy)):
+            return (0, 0)
         ts = time.monotonic() if now is None else float(now)
         if ts < self._freeze_until:
             return (0, 0)
         scale = self.config.touch_sensitivity
         if ts < self._damp_until:
             scale *= 0.3
-        total_x = float(dx) * scale + self._rem_x
-        total_y = float(dy) * scale + self._rem_y
+        total_x = fdx * scale + self._rem_x
+        total_y = fdy * scale + self._rem_y
         int_dx = int(math.trunc(total_x))
         int_dy = int(math.trunc(total_y))
         self._rem_x = total_x - int_dx
@@ -370,6 +405,13 @@ class AirMouseProcessor:
         now: float | None = None,
     ) -> tuple[int, int]:
         """按键按下时触发预按压微动回溯与冻结窗，返回需回退的像素补偿 (dx, dy)。"""
+        btn = str(button).strip().lower()
+        if btn not in VALID_MOUSE_BUTTONS:
+            return (0, 0)
+        # 幂等防重入：同一按键已按下时不再重复回溯和冻结，保护进行中的拖拽
+        if btn in self._pressed_buttons:
+            return (0, 0)
+
         ts = time.monotonic() if now is None else float(now)
         window_start = ts - (self.config.rollback_window_ms / 1000.0)
         sum_dx = 0.0
@@ -383,7 +425,7 @@ class AirMouseProcessor:
                 kept.append((item_ts, fdx, fdy))
         self._history = kept
 
-        self._pressed_buttons.add(button)
+        self._pressed_buttons.add(btn)
         self._freeze_until = ts + (self.config.click_freeze_ms / 1000.0)
         self._frozen_angle_rad = 0.0
         self._rem_x = 0.0
@@ -401,8 +443,11 @@ class AirMouseProcessor:
         now: float | None = None,
     ) -> None:
         """按键抬起时解除拖拽态，并施加短暂回弹衰减保护双击定位。"""
+        btn = str(button).strip().lower()
+        if btn not in VALID_MOUSE_BUTTONS:
+            return
         ts = time.monotonic() if now is None else float(now)
-        self._pressed_buttons.discard(button)
+        self._pressed_buttons.discard(btn)
         if not self._pressed_buttons:
             self._freeze_until = 0.0
             self._frozen_angle_rad = 0.0

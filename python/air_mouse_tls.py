@@ -82,6 +82,7 @@ def rank_windows_ipconfig_ips(ipconfig_text: str) -> list[str]:
     adapter_name = ""
     adapter_ips: list[str] = []
     has_gateway = False
+    expecting_gateway_cont = False
 
     def _flush() -> None:
         if not adapter_ips:
@@ -107,22 +108,27 @@ def rank_windows_ipconfig_ips(ipconfig_text: str) -> list[str]:
             adapter_name = line[:-1].strip()
             adapter_ips = []
             has_gateway = False
+            expecting_gateway_cont = False
             continue
 
         stripped = line.strip()
         lower_line = stripped.lower()
         if "ipv4" in lower_line and ":" in stripped:
+            expecting_gateway_cont = False
             val = stripped.split(":", 1)[1]
             m = _IPV4_RE.search(val)
             if m and _is_valid_lan_ipv4(m.group(1)):
                 adapter_ips.append(m.group(1))
         elif ("default gateway" in lower_line or "默认网关" in stripped) and ":" in stripped:
             val = stripped.split(":", 1)[1].strip()
-            if val:
+            expecting_gateway_cont = True
+            if val and val != "0.0.0.0":
                 has_gateway = True
-        elif adapter_ips and _IPV4_RE.fullmatch(stripped) and has_gateway is False:
-            # 处理网关跨行（先 IPv6 后 IPv4）的延续行
-            pass
+        elif expecting_gateway_cont:
+            if ":" in stripped:
+                expecting_gateway_cont = False
+            elif stripped and stripped != "0.0.0.0":
+                has_gateway = True
 
     _flush()
     scored.sort(key=lambda item: item[0], reverse=True)
