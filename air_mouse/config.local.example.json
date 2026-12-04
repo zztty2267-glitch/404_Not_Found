@@ -1,0 +1,7 @@
+{
+  "transport_mode": "dual",
+  "bind_host": "auto",
+  "sensitivity": 950.0,
+  "enable_tls": true,
+  "free_mode": false
+}

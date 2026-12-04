@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: android_client
+        working-directory: air_mouse/android_client
 
     steps:
       - name: Checkout repository
@@ -36,5 +36,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ConvenientBox-AirMouse-debug-apk
-          path: android_client/ConvenientBox-AirMouse-debug.apk
+          path: air_mouse/android_client/ConvenientBox-AirMouse-debug.apk
           retention-days: 30

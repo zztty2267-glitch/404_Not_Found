@@ -1,0 +1,21 @@
+{
+  "transport_mode": "dual",
+  "bind_host": "auto",
+  "allow_insecure_ws": false,
+  "http_port": 8764,
+  "https_port": 8765,
+  "udp_port": 8766,
+  "enable_tls": true,
+  "sensitivity": 950.0,
+  "touch_sensitivity": 1.4,
+  "min_cutoff": 0.75,
+  "beta": 0.02,
+  "deadzone_rad": 0.015,
+  "click_freeze_ms": 130.0,
+  "rollback_window_ms": 55.0,
+  "drag_unlock_deg": 2.8,
+  "invert_x": false,
+  "invert_y": false,
+  "free_mode": false,
+  "uia_fallback_port": 0
+}
