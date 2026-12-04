@@ -2,6 +2,14 @@
   "quick_capture": {
     "notes_dir": "D:/Notes/QuickCapture"
   },
+  "downloads": {
+    "include_default_downloads": true,
+    "target_dirs": [
+      "D:/Downloads/Browser",
+      "D:/Downloads/IDM"
+    ],
+    "expire_installer_days": 30
+  },
   "proxy": {
     "server": "127.0.0.1:7890"
   },

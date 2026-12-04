@@ -75,7 +75,9 @@ class ImuSensorController(
 
     private fun registerWithFallback(sm: SensorManager, sensor: Sensor, periodUs: Int) {
         try {
-            sm.registerListener(this, sensor, periodUs)
+            if (!sm.registerListener(this, sensor, periodUs)) {
+                sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
+            }
         } catch (_: SecurityException) {
             try {
                 sm.registerListener(this, sensor, SensorManager.SENSOR_DELAY_GAME)
@@ -140,7 +142,7 @@ class ImuSensorController(
     }
 
     private fun updateAutoRestState(nowElapsedNs: Long, gx: Float, gy: Float, gz: Float) {
-        if (!freeMode || manualPaused || !hasGravitySample) {
+        if (!freeMode || manualPaused || clutchActive || !hasGravitySample) {
             restingStartNs = 0L
             setAutoRestFrozen(false)
             return
@@ -173,27 +175,39 @@ class ImuSensorController(
     override fun onSensorChanged(event: SensorEvent) {
         when (event.sensor.type) {
             Sensor.TYPE_GRAVITY -> {
-                gravX = event.values[0]
-                gravY = event.values[1]
-                gravZ = event.values[2]
+                val vx = event.values[0]
+                val vy = event.values[1]
+                val vz = event.values[2]
+                if (!vx.isFinite() || !vy.isFinite() || !vz.isFinite()) return
+                gravX = vx
+                gravY = vy
+                gravZ = vz
                 hasGravitySample = true
             }
 
             Sensor.TYPE_ACCELEROMETER -> {
+                val vx = event.values[0]
+                val vy = event.values[1]
+                val vz = event.values[2]
+                if (!vx.isFinite() || !vy.isFinite() || !vz.isFinite()) return
                 if (!hasGravitySample) {
-                    gravX = event.values[0]
-                    gravY = event.values[1]
-                    gravZ = event.values[2]
+                    gravX = vx
+                    gravY = vy
+                    gravZ = vz
                     hasGravitySample = true
                 } else {
                     val alpha = 0.85f
-                    gravX = alpha * gravX + (1f - alpha) * event.values[0]
-                    gravY = alpha * gravY + (1f - alpha) * event.values[1]
-                    gravZ = alpha * gravZ + (1f - alpha) * event.values[2]
+                    gravX = alpha * gravX + (1f - alpha) * vx
+                    gravY = alpha * gravY + (1f - alpha) * vy
+                    gravZ = alpha * gravZ + (1f - alpha) * vz
                 }
             }
 
             Sensor.TYPE_GYROSCOPE -> {
+                val rawGx = event.values[0]
+                val rawGy = event.values[1]
+                val rawGz = event.values[2]
+                if (!rawGx.isFinite() || !rawGy.isFinite() || !rawGz.isFinite()) return
                 val nowNs = event.timestamp
                 val dt = if (lastGyroTimestampNs > 0L) {
                     ((nowNs - lastGyroTimestampNs) / 1_000_000_000.0).coerceIn(0.001, 0.1)
@@ -203,7 +217,7 @@ class ImuSensorController(
                 lastGyroTimestampNs = nowNs
 
                 val nowElapsedNs = SystemClock.elapsedRealtimeNanos()
-                updateAutoRestState(nowElapsedNs, event.values[0], event.values[1], event.values[2])
+                updateAutoRestState(nowElapsedNs, rawGx, rawGy, rawGz)
 
                 val clutch = clutchActive
                 val isFree = freeMode
@@ -212,9 +226,9 @@ class ImuSensorController(
                 if (active) {
                     wasEmittingActive = true
                     client.sendImu(
-                        gx = event.values[0],
-                        gy = event.values[1],
-                        gz = event.values[2],
+                        gx = rawGx,
+                        gy = rawGy,
+                        gz = rawGz,
                         gravX = gravX,
                         gravY = gravY,
                         gravZ = gravZ,

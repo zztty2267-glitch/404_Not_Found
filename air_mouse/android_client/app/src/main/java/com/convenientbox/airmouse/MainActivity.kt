@@ -7,9 +7,9 @@ import android.annotation.SuppressLint
 import android.bluetooth.BluetoothClass
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.os.Build
@@ -72,7 +72,16 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     private var padDragHeld = false
     private var pauseResetHeld = false
     private var imeFocused = false
+    private var padInteractionPaused = false
+    private var wheelStripPaused = false
+    private var settingsDrawerOpen = false
     private var padLongPressCancel: (() -> Unit)? = null
+    private var padTouchReset: (() -> Unit)? = null
+    private var wasImeVisible = false
+    private var pendingBluetoothConfig: PairingConfig? = null
+    private var activeDialog: AlertDialog? = null
+    private val locPadTmp = IntArray(2)
+    private val locBgTmp = IntArray(2)
     private var leftVisualPressed = false
     private var rightVisualPressed = false
     private var connDotPulseAnimator: ObjectAnimator? = null
@@ -86,8 +95,16 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     private val btPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val pendingCfg = pendingBluetoothConfig
+        pendingBluetoothConfig = null
         if (granted) {
-            showBluetoothDevicePickerDialog()
+            if (pendingCfg != null) {
+                val merged = mergeWithSavedConfig(pendingCfg)
+                prefs.lastConfig = merged
+                client.connect(merged)
+            } else {
+                showBluetoothDevicePickerDialog()
+            }
         } else {
             showSnackbar("未授予蓝牙权限，仍可扫码或手动使用 WSS 加密 Wi-Fi", "Wi-Fi 连") {
                 showManualConnectDialog()
@@ -105,25 +122,37 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
             return@registerForActivityResult
         }
         TactileFeedbackHelper.confirmRecenter(this)
-        if (!parsed.isBluetooth && parsed.btAddress.isNotEmpty() && hasBluetoothAdapterReady()) {
+        if (parsed.isBluetooth) {
+            connectBluetoothWithPermission(parsed)
+            return@registerForActivityResult
+        }
+        if (parsed.normalizedCertPin.isEmpty()) {
+            showSnackbar("该二维码缺少 TLS 证书指纹，请升级或重启电脑端后重扫", "重试") {
+                launchQrScanner()
+            }
+            return@registerForActivityResult
+        }
+        if (parsed.btAddress.isNotEmpty() && hasBluetoothAdapterReady()) {
             val btNameLabel = parsed.btName.ifEmpty { parsed.btAddress }
-            MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_ConvenientBox_Dialog)
+            val dlg = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_ConvenientBox_Dialog)
                 .setTitle("选择安全连接方式")
                 .setMessage("检测到电脑同时开启了蓝牙直连与加密 Wi-Fi：\n• 蓝牙直连：完全不经过校园网，不占设备额度\n• 加密 Wi-Fi：WSS + SHA-256 证书指纹钉扎")
                 .setPositiveButton("蓝牙直连 ($btNameLabel)") { _, _ ->
                     val btCfg = parsed.copy(transport = PairingConfig.TRANSPORT_BLUETOOTH)
-                    prefs.lastConfig = btCfg
-                    client.connect(btCfg)
+                    connectBluetoothWithPermission(btCfg)
                 }
                 .setNegativeButton("加密 Wi-Fi") { _, _ ->
-                    prefs.lastConfig = parsed
-                    client.connect(parsed)
+                    val merged = mergeWithSavedConfig(parsed)
+                    prefs.lastConfig = merged
+                    client.connect(merged)
                 }
-                .show()
+                .create()
+            showManagedDialog(dlg)
             return@registerForActivityResult
         }
-        prefs.lastConfig = parsed
-        client.connect(parsed)
+        val merged = mergeWithSavedConfig(parsed)
+        prefs.lastConfig = merged
+        client.connect(merged)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -163,6 +192,12 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                 basePadRight + insets.right,
                 basePadBottom + insets.bottom,
             )
+            // 软键盘被返回键或输入法收起按钮隐藏时自动退出 EditText 焦点，避免 imeFocused 持续锁死陀螺仪
+            val imeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime())
+            if (wasImeVisible && !imeVisible && binding.etIme.hasFocus()) {
+                binding.etIme.clearFocus()
+            }
+            wasImeVisible = imeVisible
             windowInsets
         }
         ViewCompat.requestApplyInsets(binding.rootStage)
@@ -197,6 +232,7 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
         super.onResume()
         binding.auroraBg.startAnimation()
         binding.touchPad.resumeVisuals()
+        binding.wheelStrip.resumeVisuals()
         sensorController.start()
         prefs.lastConfig?.let { client.reconnectIfNeeded(it) }
         updateConnectingPulse(!client.isConnected && client.isConnecting)
@@ -224,6 +260,8 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     override fun onDestroy() {
         updateConnectingPulse(false)
         sensorController.onAutoRestStateChanged = null
+        activeDialog?.dismiss()
+        activeDialog = null
         cancelPendingViewAnimators()
         releaseHeldButtons()
         mainHandler.removeCallbacksAndMessages(null)
@@ -304,10 +342,16 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     }
 
     private fun syncClutchToSensor() {
+        val padPaused = padInteractionPaused &&
+            !padDragHeld &&
+            activeVolumeButtons.isEmpty() &&
+            !touchLeftHeld
         val active = client.isConnected &&
-            (touchClutchActive || touchLeftHeld || padDragHeld || activeVolumeButtons.isNotEmpty())
+            ((touchClutchActive && !padPaused) || touchLeftHeld || padDragHeld || activeVolumeButtons.isNotEmpty())
         sensorController.setClutchActive(active)
-        sensorController.setManualPaused(pauseResetHeld || imeFocused)
+        sensorController.setManualPaused(
+            pauseResetHeld || imeFocused || settingsDrawerOpen || wheelStripPaused || padPaused
+        )
         refreshPadState()
     }
 
@@ -351,7 +395,10 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                 translateDp = 1.6f,
             )
         }
+        padInteractionPaused = false
+        wheelStripPaused = false
         touchClutchActive = false
+        padTouchReset?.invoke()
         binding.touchPad.setTouchPoint(binding.touchPad.width * 0.5f, binding.touchPad.height * 0.5f, false)
         syncClutchToSensor()
         refreshBottomButtonsVisual()
@@ -499,19 +546,19 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                         "连接模式：WSS 加密 + SHA-256 证书指纹钉扎\n目标地址：${cfg.ip}\nWSS 端口：${cfg.httpsPort} · UDP 端口：${cfg.udpPort}"
                     else -> "已加密连接"
                 }
-                MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_ConvenientBox_Dialog)
+                val dlg = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_ConvenientBox_Dialog)
                     .setTitle("当前安全连接状态")
                     .setMessage(detailMsg)
                     .setPositiveButton("保持连接", null)
                     .setNegativeButton("断开连接") { _, _ -> client.disconnect() }
-                    .show()
+                    .create()
+                showManagedDialog(dlg)
             }
         }
         binding.btnScan.setOnClickListener { launchQrScanner() }
         binding.btnManual.setOnClickListener { openBluetoothPickerOrPermission() }
         binding.btnSettings.setOnClickListener {
-            val currentlyVisible = binding.layoutSettings.visibility == View.VISIBLE
-            toggleSettingsDrawer(!currentlyVisible)
+            toggleSettingsDrawer(!settingsDrawerOpen)
         }
     }
 
@@ -522,6 +569,8 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
 
         val animateMotion = TactileFeedbackHelper.isAnimatorEnabled(this)
         if (show) {
+            settingsDrawerOpen = true
+            syncClutchToSensor()
             binding.btnSettings.setBackgroundResource(R.drawable.bg_key_active)
             binding.btnSettings.setTextColor(ContextCompat.getColor(this, R.color.accent_silver))
             drawer.visibility = View.VISIBLE
@@ -540,6 +589,11 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                 drawer.translationY = 0f
             }
         } else {
+            if (settingsDrawerOpen) {
+                sensorController.freezeForClick(100L)
+                settingsDrawerOpen = false
+                syncClutchToSensor()
+            }
             binding.btnSettings.setBackgroundResource(R.drawable.bg_key_surface)
             binding.btnSettings.setTextColor(ContextCompat.getColor(this, R.color.text_primary))
             if (animateMotion) {
@@ -562,20 +616,25 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     }
 
     private fun bindImeAndQuickKeys() {
+        val sendTextWithFeedback = { str: String ->
+            if (ensureConnectedOrPrompt()) {
+                client.sendText(str)
+                true
+            } else {
+                false
+            }
+        }
         val flushEditText = {
             val txt = binding.etIme.text?.toString().orEmpty()
             if (txt.isEmpty()) {
                 if (!client.isConnected) ensureConnectedOrPrompt()
-            } else if (ensureConnectedOrPrompt()) {
-                client.sendText(txt)
+            } else if (sendTextWithFeedback(txt)) {
                 binding.etIme.setText("")
             }
         }
 
         binding.etIme.onCommitToPc = { text ->
-            if (ensureConnectedOrPrompt()) {
-                client.sendText(text)
-            }
+            sendTextWithFeedback(text)
         }
         binding.etIme.onBackspaceWhenEmpty = {
             if (client.isConnected) {
@@ -591,8 +650,8 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
             }
         }
         binding.etIme.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEND) {
-                flushEditText()
+            if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
+                binding.etIme.onEnterAction?.invoke()
                 true
             } else {
                 false
@@ -744,8 +803,9 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
             TactileFeedbackHelper.keyTap(this)
             prefs.freeMode = isChecked
             sensorController.setFreeMode(isChecked)
+            padInteractionPaused = false
             client.sendConfigUpdate(freeMode = isChecked)
-            refreshPadState()
+            syncClutchToSensor()
         }
         binding.swDimScreen.setOnCheckedChangeListener { _, isChecked ->
             TactileFeedbackHelper.keyTap(this)
@@ -767,14 +827,12 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     private fun mapTouchPadPointToRootNorm(localX: Float, localY: Float): Pair<Float, Float> {
         val padW = binding.touchPad.width.coerceAtLeast(1).toFloat()
         val padH = binding.touchPad.height.coerceAtLeast(1).toFloat()
-        val locPad = IntArray(2)
-        val locBg = IntArray(2)
-        binding.touchPad.getLocationInWindow(locPad)
-        binding.auroraBg.getLocationInWindow(locBg)
+        binding.touchPad.getLocationInWindow(locPadTmp)
+        binding.auroraBg.getLocationInWindow(locBgTmp)
         val rootW = binding.auroraBg.width.coerceAtLeast(1).toFloat()
         val rootH = binding.auroraBg.height.coerceAtLeast(1).toFloat()
-        val nx = (locPad[0] - locBg[0] + localX.coerceIn(0f, padW)) / rootW
-        val ny = (locPad[1] - locBg[1] + localY.coerceIn(0f, padH)) / rootH
+        val nx = (locPadTmp[0] - locBgTmp[0] + localX.coerceIn(0f, padW)) / rootW
+        val ny = (locPadTmp[1] - locBgTmp[1] + localY.coerceIn(0f, padH)) / rootH
         return nx to ny
     }
 
@@ -787,6 +845,7 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     private fun bindTouchPadAndWheel() {
         val density = resources.displayMetrics.density
         val tapSlopPx = 14f * density
+        val doubleTapDragSlopPx = 42f * density
         val wheelStepPx = 9f * density
         val wheelSpeedRefPx = 18f * density
         val longPressTimeoutMs = 280L
@@ -798,6 +857,8 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
         var movedDist = 0f
         var downTimeMs = 0L
         var lastTapUpTimeMs = 0L
+        var lastTapUpX = 0f
+        var lastTapUpY = 0f
         var padScrolling = false
         var padScrollAccum = 0f
         var longPressTriggered = false
@@ -808,6 +869,14 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
             pendingLongPressRunnable = null
         }
         padLongPressCancel = { cancelPendingLongPress() }
+        padTouchReset = {
+            cancelPendingLongPress()
+            activePointerId = MotionEvent.INVALID_POINTER_ID
+            padScrolling = false
+            padScrollAccum = 0f
+            longPressTriggered = false
+            movedDist = 0f
+        }
 
         binding.touchPad.setOnTouchListener { _, ev ->
             when (ev.actionMasked) {
@@ -835,35 +904,50 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                     binding.touchPad.setTouchPoint(ev.x, ev.y, true)
                     updateAuroraFocusFromPad(ev.x, ev.y, true)
 
-                    if (downTimeMs - lastTapUpTimeMs <= doubleTapDragWindowMs) {
-                        // 双击第二下按住不放直接进入左键拖拽，单手即可圈选或拖移窗口
+                    val tapPointerAllowed = prefs.freeMode || !sensorController.hasGyroscope
+                    val withinDoubleTapSpace = hypot(ev.x - lastTapUpX, ev.y - lastTapUpY) <= doubleTapDragSlopPx
+                    if (tapPointerAllowed &&
+                        downTimeMs - lastTapUpTimeMs <= doubleTapDragWindowMs &&
+                        withinDoubleTapSpace
+                    ) {
+                        // 同区双击第二下按住不放进入左键拖拽，先保留 90ms 落指防抖以免常规双击拖偏图标
                         lastTapUpTimeMs = 0L
+                        padInteractionPaused = false
                         padDragHeld = true
-                        sensorController.clearClickFreeze()
+                        sensorController.freezeForClick(90L)
                         TactileFeedbackHelper.clickCrisp(this)
                         client.sendMouseButton("left", "down")
                         syncClutchToSensor()
                         refreshBottomButtonsVisual()
                     } else {
-                        // 按下瞬时 130ms 防抖冻结避免大拇指落指震动带跑指针
-                        sensorController.freezeForClick(130L)
-                        if (!prefs.freeMode) {
-                            TactileFeedbackHelper.clutchEngage(this)
-                        }
-                        val runnable = Runnable {
-                            if (activePointerId != MotionEvent.INVALID_POINTER_ID &&
-                                !padScrolling &&
-                                !padDragHeld &&
-                                movedDist < tapSlopPx
-                            ) {
-                                longPressTriggered = true
-                                sensorController.freezeForClick(130L)
-                                TactileFeedbackHelper.rightClickCrisp(this)
-                                client.sendMouseButton("right", "click")
+                        if (prefs.freeMode && sensorController.hasGyroscope) {
+                            // 常开飞鼠下，手指在主触控区轻点/等右键/划动滚轮期间全程暂停陀螺仪，防止手指滑动引起的机身微晃带偏指针
+                            padInteractionPaused = true
+                        } else {
+                            // 离合按住模式或无陀螺仪手机：按下瞬时 130ms 防抖冻结避免落指震动带跑指针
+                            padInteractionPaused = false
+                            sensorController.freezeForClick(130L)
+                            if (!prefs.freeMode && sensorController.hasGyroscope) {
+                                TactileFeedbackHelper.clutchEngage(this)
                             }
                         }
-                        pendingLongPressRunnable = runnable
-                        mainHandler.postDelayed(runnable, longPressTimeoutMs)
+                        if (tapPointerAllowed) {
+                            val runnable = Runnable {
+                                if (client.isConnected &&
+                                    activePointerId != MotionEvent.INVALID_POINTER_ID &&
+                                    !padScrolling &&
+                                    !padDragHeld &&
+                                    movedDist < tapSlopPx
+                                ) {
+                                    longPressTriggered = true
+                                    sensorController.freezeForClick(130L)
+                                    TactileFeedbackHelper.rightClickCrisp(this)
+                                    client.sendMouseButton("right", "click")
+                                }
+                            }
+                            pendingLongPressRunnable = runnable
+                            mainHandler.postDelayed(runnable, longPressTimeoutMs)
+                        }
                         syncClutchToSensor()
                     }
                 }
@@ -887,17 +971,18 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                         }
 
                         if (!sensorController.hasGyroscope) {
-                            // 无陀螺仪的手机自动降级为触控板相对滑移（拖拽与普通移动通用）
-                            if (abs(dx) > 0.3f || abs(dy) > 0.3f) {
-                                client.sendTouchMove(dx, dy)
+                            // 无陀螺仪手机自动降级为触控板相对滑移，按屏幕密度归一化速度
+                            val normDx = dx / density * 1.4f
+                            val normDy = dy / density * 1.4f
+                            if (abs(normDx) > 0.3f || abs(normDy) > 0.3f) {
+                                client.sendTouchMove(normDx, normDy)
                             }
                         } else if (prefs.freeMode && !padDragHeld && !longPressTriggered) {
-                            // 常开飞鼠下，大拇指在主触控区上下滑动直接变为精密滚轮
+                            // 常开飞鼠下，大拇指在主触控区滑动直接变为精密滚轮（全程保持陀螺仪暂停防漂移）
                             if (movedDist >= tapSlopPx) {
                                 padScrolling = true
                             }
                             if (padScrolling) {
-                                sensorController.clearClickFreeze()
                                 padScrollAccum += dy
                                 if (abs(padScrollAccum) >= wheelStepPx) {
                                     val rawDelta = (-padScrollAccum * 1.4f).roundToInt()
@@ -908,7 +993,10 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                                     client.sendWheel(delta)
                                 }
                             }
-                        } else if (!padDragHeld && movedDist >= tapSlopPx) {
+                        } else if (padDragHeld && movedDist >= tapSlopPx) {
+                            // 确认开始拖拽移动手腕后立即解除双击保护微冻
+                            sensorController.clearClickFreeze()
+                        } else if (!prefs.freeMode && !padDragHeld && movedDist >= tapSlopPx) {
                             // 离合按住模式开始移动手腕前立即解除点击微冻
                             sensorController.clearClickFreeze()
                         }
@@ -938,7 +1026,11 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                         padDragHeld = false
                         padScrolling = false
                         longPressTriggered = false
+                        padInteractionPaused = false
                         touchClutchActive = false
+                        binding.touchPad.setTouchPoint(lastX, lastY, false)
+                        refreshBottomButtonsVisual()
+                        syncClutchToSensor()
                         if (ev.actionMasked == MotionEvent.ACTION_UP &&
                             now - downTimeMs < 260L &&
                             movedDist < tapSlopPx
@@ -951,6 +1043,7 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                     val wasDragHeld = padDragHeld
                     val wasScrolling = padScrolling
                     val wasLongPress = longPressTriggered
+                    val wasPadPaused = padInteractionPaused
                     padDragHeld = false
                     padScrolling = false
                     longPressTriggered = false
@@ -958,6 +1051,8 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                     binding.touchPad.setTouchPoint(lastX, lastY, false)
 
                     if (wasDragHeld) {
+                        padInteractionPaused = false
+                        sensorController.freezeForClick(110L)
                         TactileFeedbackHelper.releaseSoft(this)
                         client.sendMouseButton("left", "up")
                         refreshBottomButtonsVisual()
@@ -965,21 +1060,33 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                         return@setOnTouchListener true
                     }
 
-                    if (!prefs.freeMode) {
-                        TactileFeedbackHelper.releaseSoft(this)
-                    }
-                    syncClutchToSensor()
-
-                    if (ev.actionMasked == MotionEvent.ACTION_UP &&
+                    val tapPointerAllowed = prefs.freeMode || !sensorController.hasGyroscope
+                    val isTapLeftClick = tapPointerAllowed &&
+                        ev.actionMasked == MotionEvent.ACTION_UP &&
                         !wasScrolling &&
                         !wasLongPress &&
                         now - downTimeMs < longPressTimeoutMs &&
                         movedDist < tapSlopPx
-                    ) {
+
+                    // 先挂载抬指防抖时间窗，再解除主区暂停，避免解除瞬间与防抖之间漏帧漂移
+                    if (isTapLeftClick) {
                         sensorController.freezeForClick(130L)
+                    } else if (wasPadPaused || wasScrolling || wasLongPress) {
+                        sensorController.freezeForClick(120L)
+                    }
+                    padInteractionPaused = false
+
+                    if (!prefs.freeMode && sensorController.hasGyroscope) {
+                        TactileFeedbackHelper.releaseSoft(this)
+                    }
+                    syncClutchToSensor()
+
+                    if (isTapLeftClick) {
                         TactileFeedbackHelper.clickCrisp(this)
                         client.sendMouseButton("left", "click")
                         lastTapUpTimeMs = now
+                        lastTapUpX = lastX
+                        lastTapUpY = lastY
                     }
                 }
             }
@@ -993,6 +1100,8 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                 MotionEvent.ACTION_DOWN -> {
                     wheelLastY = ev.y
                     wheelAccum = 0f
+                    wheelStripPaused = true
+                    syncClutchToSensor()
                     binding.wheelStrip.setEngaged(true, ev.y)
                     TactileFeedbackHelper.wheelDetent(this, 0.25f)
                 }
@@ -1017,6 +1126,11 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     binding.wheelStrip.setEngaged(false)
+                    if (wheelStripPaused) {
+                        sensorController.freezeForClick(120L)
+                        wheelStripPaused = false
+                        syncClutchToSensor()
+                    }
                     if (ev.actionMasked == MotionEvent.ACTION_UP && !client.isConnected) {
                         ensureConnectedOrPrompt()
                     }
@@ -1119,7 +1233,9 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                 }
 
                 MotionEvent.ACTION_UP -> {
+                    if (!pauseResetHeld) return@setOnTouchListener true
                     val heldDurationMs = SystemClock.uptimeMillis() - recenterDownMs
+                    sensorController.freezeForClick(120L)
                     pauseResetHeld = false
                     v.setBackgroundResource(R.drawable.bg_mouse_recenter)
                     TactileFeedbackHelper.animatePressState(
@@ -1170,7 +1286,7 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
             return
         }
 
-        val manualPaused = pauseResetHeld || imeFocused
+        val manualPaused = pauseResetHeld || imeFocused || settingsDrawerOpen
         val restingFrozen = sensorController.isAutoRestFrozen
         val active = (touchClutchActive || prefs.freeMode || activeVolumeButtons.isNotEmpty() || touchLeftHeld || padDragHeld) &&
             !manualPaused &&
@@ -1315,18 +1431,60 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
         window.attributes = attrs
         binding.auroraBg.setDimmed(dim)
         binding.touchPad.setDimmed(dim)
+        binding.wheelStrip.alpha = if (dim) 0.12f else 1.0f
     }
 
-    private fun hasBluetoothConnectPermission(): Boolean {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.BLUETOOTH_CONNECT,
-            ) == PackageManager.PERMISSION_GRANTED
+    private fun mergeWithSavedConfig(next: PairingConfig): PairingConfig {
+        val saved = prefs.lastConfig ?: return next
+        return if (next.isBluetooth) {
+            next.copy(
+                ip = next.ip.ifEmpty { saved.ip },
+                httpPort = if (next.httpPort != 8764) next.httpPort else saved.httpPort,
+                httpsPort = if (next.httpsPort != 8765) next.httpsPort else saved.httpsPort,
+                udpPort = if (next.udpPort != 8766) next.udpPort else saved.udpPort,
+                token = next.token.ifEmpty { saved.token },
+                certSha256 = next.certSha256.ifEmpty { saved.certSha256 },
+            )
         } else {
-            true
+            next.copy(
+                btAddress = next.btAddress.ifEmpty { saved.btAddress },
+                btName = next.btName.ifEmpty { saved.btName },
+            )
         }
     }
+
+    private fun showManagedDialog(dialog: AlertDialog) {
+        activeDialog?.dismiss()
+        activeDialog = dialog
+        dialog.setOnDismissListener {
+            if (activeDialog === dialog) activeDialog = null
+        }
+        dialog.show()
+    }
+
+    private fun launchBluetoothSettingsSafely() {
+        try {
+            startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
+        } catch (_: ActivityNotFoundException) {
+            showSnackbar("当前设备无法打开系统蓝牙设置界面")
+        }
+    }
+
+    private fun connectBluetoothWithPermission(cfg: PairingConfig) {
+        if (!hasBluetoothConnectPermission()) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                pendingBluetoothConfig = cfg
+                btPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
+                return
+            }
+        }
+        val merged = mergeWithSavedConfig(cfg)
+        prefs.lastConfig = merged
+        client.connect(merged)
+    }
+
+    private fun hasBluetoothConnectPermission(): Boolean =
+        BluetoothAirMouseTransport.isPermissionGranted(this)
 
     private fun hasBluetoothAdapterReady(): Boolean {
         val adapter = (getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
@@ -1336,6 +1494,7 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     private fun openBluetoothPickerOrPermission() {
         if (!hasBluetoothConnectPermission()) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                pendingBluetoothConfig = null
                 btPermissionLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT)
             }
             return
@@ -1353,15 +1512,14 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
             return
         }
         if (!adapter.isEnabled) {
-            MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_ConvenientBox_Dialog)
+            val dlg = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_ConvenientBox_Dialog)
                 .setTitle("请先开启手机蓝牙")
                 .setMessage("开启蓝牙并在系统蓝牙中与电脑配对一次后，即可脱离校园网直连使用。")
-                .setPositiveButton("打开蓝牙设置") { _, _ ->
-                    startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
-                }
+                .setPositiveButton("打开蓝牙设置") { _, _ -> launchBluetoothSettingsSafely() }
                 .setNeutralButton("Wi-Fi 加密连") { _, _ -> showManualConnectDialog() }
                 .setNegativeButton("取消", null)
-                .show()
+                .create()
+            showManagedDialog(dlg)
             return
         }
 
@@ -1377,15 +1535,14 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
         )
 
         if (sortedDevices.isEmpty()) {
-            MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_ConvenientBox_Dialog)
+            val dlg = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_ConvenientBox_Dialog)
                 .setTitle("暂无已配对蓝牙设备")
                 .setMessage("请先打开系统蓝牙设置完成一次手机与电脑的系统配对（配对后点此直接一键连接）。")
-                .setPositiveButton("系统蓝牙配对") { _, _ ->
-                    startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
-                }
+                .setPositiveButton("系统蓝牙配对") { _, _ -> launchBluetoothSettingsSafely() }
                 .setNeutralButton("Wi-Fi 加密连") { _, _ -> showManualConnectDialog() }
                 .setNegativeButton("关闭", null)
-                .show()
+                .create()
+            showManagedDialog(dlg)
             return
         }
 
@@ -1397,26 +1554,27 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
             "$tag$name\n${dev.address}"
         }.toTypedArray()
 
-        MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_ConvenientBox_Dialog)
+        val dlg = MaterialAlertDialogBuilder(this, R.style.ThemeOverlay_ConvenientBox_Dialog)
             .setTitle("选择已配对电脑（蓝牙直连）")
             .setItems(labels) { _, which ->
                 val dev = sortedDevices[which]
                 val devName = dev.name?.takeIf { it.isNotBlank() } ?: dev.address
-                val btCfg = PairingConfig(
-                    btAddress = dev.address,
-                    btName = devName,
-                    transport = PairingConfig.TRANSPORT_BLUETOOTH,
+                val btCfg = mergeWithSavedConfig(
+                    PairingConfig(
+                        btAddress = dev.address,
+                        btName = devName,
+                        transport = PairingConfig.TRANSPORT_BLUETOOTH,
+                    )
                 )
                 TactileFeedbackHelper.confirmRecenter(this)
                 prefs.lastConfig = btCfg
                 client.connect(btCfg)
             }
             .setNeutralButton("Wi-Fi 加密连") { _, _ -> showManualConnectDialog() }
-            .setNegativeButton("蓝牙设置") { _, _ ->
-                startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS))
-            }
+            .setNegativeButton("蓝牙设置") { _, _ -> launchBluetoothSettingsSafely() }
             .setPositiveButton("关闭", null)
-            .show()
+            .create()
+        showManagedDialog(dlg)
     }
 
     private fun showManualConnectDialog() {
@@ -1457,8 +1615,8 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                 val pin = PairingConfig.normalizeSha256Hex(etCertPin.text.toString())
 
                 when {
-                    ip.isEmpty() || ip.any { it.isWhitespace() } -> {
-                        etIp.error = "请输入有效的 PC 局域网/热点 IP"
+                    !PairingConfig.isValidHost(ip) -> {
+                        etIp.error = "请输入纯 IPv4/主机名（勿带协议头或端口）"
                         etIp.requestFocus()
                     }
 
@@ -1472,8 +1630,8 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                         etUdpPort.requestFocus()
                     }
 
-                    tok.isEmpty() -> {
-                        etToken.error = "请输入安全 Token"
+                    !PairingConfig.isValidToken(tok) -> {
+                        etToken.error = "请输入有效的安全 Token（仅含可见英文符号）"
                         etToken.requestFocus()
                     }
 
@@ -1483,14 +1641,16 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                     }
 
                     else -> {
-                        val cfg = PairingConfig(
-                            ip = ip,
-                            httpPort = 8764,
-                            udpPort = up,
-                            token = tok,
-                            httpsPort = sp,
-                            certSha256 = pin,
-                            transport = PairingConfig.TRANSPORT_WIFI,
+                        val cfg = mergeWithSavedConfig(
+                            PairingConfig(
+                                ip = ip,
+                                httpPort = 8764,
+                                udpPort = up,
+                                token = tok,
+                                httpsPort = sp,
+                                certSha256 = pin,
+                                transport = PairingConfig.TRANSPORT_WIFI,
+                            )
                         )
                         prefs.lastConfig = cfg
                         client.connect(cfg)
@@ -1499,16 +1659,20 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
                 }
             }
         }
-        dialog.show()
+        showManagedDialog(dialog)
     }
 
     override fun onConnectionStateChanged(connected: Boolean, message: String) {
+        if (isFinishing || isDestroyed) return
         val colorRes = if (connected) R.color.status_ok else R.color.status_warn
         binding.connDot.backgroundTintList = ColorStateList.valueOf(ContextCompat.getColor(this, colorRes))
         binding.statusPill.setBackgroundResource(
             if (connected) R.drawable.bg_glass_pill_connected else R.drawable.bg_glass_pill
         )
-        updateConnectingPulse(!connected && (client.isConnecting || message.contains("正在连接")))
+        updateConnectingPulse(!connected && client.isConnecting)
+        if (!connected && !client.isConnecting) {
+            releaseHeldButtons()
+        }
         if (connected && TactileFeedbackHelper.isAnimatorEnabled(this)) {
             binding.connDot.animate().cancel()
             binding.connDot.scaleX = 1f
@@ -1554,14 +1718,26 @@ class MainActivity : AppCompatActivity(), AirMouseClient.Listener {
     }
 
     override fun onAuthError(message: String) {
+        if (isFinishing || isDestroyed) return
         updateConnectingPulse(false)
+        releaseHeldButtons()
         binding.statusPill.setBackgroundResource(R.drawable.bg_glass_pill)
         binding.connDot.backgroundTintList =
             ColorStateList.valueOf(ContextCompat.getColor(this, R.color.status_err))
         binding.tvStatus.text = message
         refreshPadState()
-        showSnackbar(message, "重新扫码") {
-            launchQrScanner()
+        if (message.contains("权限") || message.contains("配对")) {
+            showSnackbar(message, "去配对/授权") {
+                if (!hasBluetoothConnectPermission()) {
+                    openBluetoothPickerOrPermission()
+                } else {
+                    launchBluetoothSettingsSafely()
+                }
+            }
+        } else {
+            showSnackbar(message, "重新扫码") {
+                launchQrScanner()
+            }
         }
     }
 

@@ -18,12 +18,13 @@ from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtGui import QColor, QFont, QImage, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
-from common_config import ROOT_DIR
+from common_config import ROOT_DIR, atomic_write_text
+import toolbox_core
 from ui_theme import UI_FONT_FAMILY, MONO_FONT_FAMILY
 
 
 DEFAULT_COLOR_HISTORY_PATH = ROOT_DIR / "logs" / "color_history.json"
-CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
+CREATE_NO_WINDOW = toolbox_core.CREATE_NO_WINDOW
 
 # Windows 原生 WinRT OCR PowerShell 调用脚本（纯离线执行，无外部依赖）
 _WINRT_OCR_PS = r"""
@@ -214,10 +215,10 @@ class ColorHistoryStore:
             self._items = []
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self._items, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        atomic_write_text(
+            self.path,
+            json.dumps(self._items, ensure_ascii=False, indent=2),
+        )
 
     def add(self, color_dict: dict[str, str]) -> list[dict[str, str]]:
         """新增一条取色记录并去重置顶，返回更新后的完整列表。"""

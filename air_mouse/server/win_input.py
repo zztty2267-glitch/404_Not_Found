@@ -12,17 +12,15 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
-import json
+import math
 import os
-import socket
 import threading
 import time
-from typing import Callable
+from typing import Any, Callable
 
 
 INPUT_MOUSE = 0
 INPUT_KEYBOARD = 1
-INPUT_HARDWARE = 2
 
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -175,12 +173,24 @@ ALLOWED_KEY_COMBOS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _private_user32() -> Any:
+    """获取显式声明 64 位原型的私有 user32 WinDLL 实例，避免污染全局 ctypes.windll。"""
+    u32 = ctypes.WinDLL("user32", use_last_error=True)
+    u32.SendInput.argtypes = [wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int]
+    u32.SendInput.restype = wintypes.UINT
+    u32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+    u32.GetCursorPos.restype = wintypes.BOOL
+    u32.GetSystemMetrics.argtypes = [ctypes.c_int]
+    u32.GetSystemMetrics.restype = ctypes.c_int
+    return u32
+
+
 def enable_per_monitor_dpi_awareness() -> bool:
     """在 Windows 上启用 Per-Monitor V2 DPI 感知，避免高缩放屏坐标偏移。"""
     if os.name != "nt":
         return False
     try:
-        user32 = ctypes.windll.user32
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
         user32.SetProcessDpiAwarenessContext.restype = wintypes.BOOL
         # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4
@@ -190,7 +200,10 @@ def enable_per_monitor_dpi_awareness() -> bool:
     except Exception:
         pass
     try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        shcore = ctypes.WinDLL("shcore", use_last_error=True)
+        shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+        shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+        shcore.SetProcessDpiAwareness(2)
         return True
     except Exception:
         return False
@@ -210,14 +223,15 @@ def compute_virtual_desktop_abs(
     clamped_x = max(int(vx), min(int(vx) + safe_w - 1, int(target_x)))
     clamped_y = max(int(vy), min(int(vy) + safe_h - 1, int(target_y)))
 
+    # 采用 ceil 保证边界严格对齐 (0, 65535) 且高分屏(>=3840)下 1px 微移不被向下截断吞噬
     if safe_w <= 1:
         norm_x = 0
     else:
-        norm_x = int(round((clamped_x - int(vx)) * 65535 / (safe_w - 1)))
+        norm_x = int(math.ceil((clamped_x - int(vx)) * 65535.0 / (safe_w - 1)))
     if safe_h <= 1:
         norm_y = 0
     else:
-        norm_y = int(round((clamped_y - int(vy)) * 65535 / (safe_h - 1)))
+        norm_y = int(math.ceil((clamped_y - int(vy)) * 65535.0 / (safe_h - 1)))
 
     norm_x = max(0, min(65535, norm_x))
     norm_y = max(0, min(65535, norm_y))
@@ -282,7 +296,7 @@ class WinInputInjector:
         self,
         *,
         send_fn: Callable[[list[INPUT]], int] | None = None,
-        cursor_pos_fn: Callable[[], tuple[int, int]] | None = None,
+        cursor_pos_fn: Callable[[], tuple[int, int] | None] | None = None,
         virtual_bounds_fn: Callable[[], tuple[int, int, int, int]] | None = None,
         primary_size_fn: Callable[[], tuple[int, int]] | None = None,
         uia_fallback_port: int = 0,
@@ -294,8 +308,9 @@ class WinInputInjector:
         self._uia_fallback_port = int(uia_fallback_port)
         self._lock = threading.Lock()
         self._pressed_buttons: set[str] = set()
-        self._uia_sock: socket.socket | None = None
         self._clipboard_paste_gen = 0
+        self._clipboard_has_saved = False
+        self._saved_clipboard_text: str | None = None
         self._clipboard_restore_delay = 0.085
         if send_fn is None:
             enable_per_monitor_dpi_awareness()
@@ -305,22 +320,22 @@ class WinInputInjector:
         if os.name != "nt" or not items:
             return 0
         arr = (INPUT * len(items))(*items)
-        return int(ctypes.windll.user32.SendInput(len(items), arr, ctypes.sizeof(INPUT)))
+        return int(_private_user32().SendInput(len(items), arr, ctypes.sizeof(INPUT)))
 
     @staticmethod
-    def _win32_get_cursor_pos() -> tuple[int, int]:
+    def _win32_get_cursor_pos() -> tuple[int, int] | None:
         if os.name != "nt":
             return (0, 0)
         pt = wintypes.POINT()
-        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+        if _private_user32().GetCursorPos(ctypes.byref(pt)):
             return (int(pt.x), int(pt.y))
-        return (0, 0)
+        return None
 
     @staticmethod
     def _win32_get_virtual_bounds() -> tuple[int, int, int, int]:
         if os.name != "nt":
             return (0, 0, 1920, 1080)
-        u32 = ctypes.windll.user32
+        u32 = _private_user32()
         vx = int(u32.GetSystemMetrics(SM_XVIRTUALSCREEN))
         vy = int(u32.GetSystemMetrics(SM_YVIRTUALSCREEN))
         vw = int(u32.GetSystemMetrics(SM_CXVIRTUALSCREEN)) or int(u32.GetSystemMetrics(SM_CXSCREEN))
@@ -331,7 +346,7 @@ class WinInputInjector:
     def _win32_get_primary_size() -> tuple[int, int]:
         if os.name != "nt":
             return (1920, 1080)
-        u32 = ctypes.windll.user32
+        u32 = _private_user32()
         return (
             max(1, int(u32.GetSystemMetrics(SM_CXSCREEN))),
             max(1, int(u32.GetSystemMetrics(SM_CYSCREEN))),
@@ -364,32 +379,20 @@ class WinInputInjector:
         u32.SetClipboardData.restype = ctypes.c_void_p
         return k32, u32
 
-    def _forward_uia_fallback(self, payload: dict[str, object]) -> None:
-        """若启用了本地 AHK UIA 代理端口，转发被 UIPI 拦截的输入事件。"""
-        if self._uia_fallback_port <= 0:
-            return
-        try:
-            if self._uia_sock is None:
-                self._uia_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self._uia_sock.sendto(data, ("127.0.0.1", self._uia_fallback_port))
-        except OSError:
-            pass
-
-    def _emit_inputs(self, items: list[INPUT], fallback_payload: dict[str, object] | None = None) -> int:
+    def _emit_inputs(self, items: list[INPUT]) -> int:
         if not items:
             return 0
-        sent = self._send_fn(items)
-        if sent == 0 and fallback_payload is not None:
-            self._forward_uia_fallback(fallback_payload)
-        return sent
+        return self._send_fn(items)
 
     def move_relative(self, dx: int, dy: int) -> None:
         """在当前光标基础上按物理像素增量移动（使用虚拟桌面绝对坐标绕过系统加速）。"""
         if dx == 0 and dy == 0:
             return
         with self._lock:
-            cur_x, cur_y = self._cursor_pos_fn()
+            pos = self._cursor_pos_fn()
+            if pos is None:
+                return
+            cur_x, cur_y = pos
             vx, vy, vw, vh = self._virtual_bounds_fn()
             norm_x, norm_y, _, _ = compute_virtual_desktop_abs(
                 cur_x + int(dx), cur_y + int(dy), vx, vy, vw, vh
@@ -403,7 +406,7 @@ class WinInputInjector:
                 time=0,
                 dwExtraInfo=0,
             )
-            self._emit_inputs([inp], {"op": "move", "dx": int(dx), "dy": int(dy)})
+            self._emit_inputs([inp])
 
     def move_center(self) -> None:
         """将鼠标指针瞬间居中至主显示器中心。"""
@@ -422,7 +425,7 @@ class WinInputInjector:
                 time=0,
                 dwExtraInfo=0,
             )
-            self._emit_inputs([inp], {"op": "center"})
+            self._emit_inputs([inp])
 
     def mouse_button(self, button: str, action: str) -> None:
         """注入鼠标左右中键事件（down / up / click / double_click）。"""
@@ -452,18 +455,20 @@ class WinInputInjector:
                 inp.mi = MOUSEINPUT(dwFlags=up_flag)
                 items.append(inp)
             elif act == "click":
+                self._pressed_buttons.discard(btn)
                 for flg in (down_flag, up_flag):
                     inp = INPUT(type=INPUT_MOUSE)
                     inp.mi = MOUSEINPUT(dwFlags=flg)
                     items.append(inp)
             elif act == "double_click":
+                self._pressed_buttons.discard(btn)
                 for flg in (down_flag, up_flag, down_flag, up_flag):
                     inp = INPUT(type=INPUT_MOUSE)
                     inp.mi = MOUSEINPUT(dwFlags=flg)
                     items.append(inp)
             else:
                 raise ValueError(f"不支持的按键动作: {action}")
-            self._emit_inputs(items, {"op": "button", "button": btn, "action": act})
+            self._emit_inputs(items)
 
     def release_all_buttons(self) -> None:
         """安全释放所有记录为按下状态的鼠标键（防止客户端断连导致左键卡死）。"""
@@ -499,7 +504,7 @@ class WinInputInjector:
                 inp.mi = MOUSEINPUT(mouseData=int(delta_x) & 0xFFFFFFFF, dwFlags=MOUSEEVENTF_HWHEEL)
                 items.append(inp)
             if items:
-                self._emit_inputs(items, {"op": "wheel", "dy": int(delta_y), "dx": int(delta_x)})
+                self._emit_inputs(items)
 
     def send_text(self, text: str) -> None:
         """将任意中文/英文/Emoji 文本注入到当前焦点窗口。"""
@@ -509,7 +514,7 @@ class WinInputInjector:
         if len(text) <= 80 and "\n" not in text and "\r" not in text and "\t" not in text:
             items = encode_unicode_inputs(text)
             with self._lock:
-                self._emit_inputs(items, {"op": "text", "text": text})
+                self._emit_inputs(items)
             return
 
         # 长段落/多行文本：备份剪贴板 -> 写入 -> Ctrl+V -> 延时恢复
@@ -518,34 +523,45 @@ class WinInputInjector:
         else:
             items = encode_unicode_inputs(text)
             with self._lock:
-                self._emit_inputs(items, {"op": "text", "text": text})
+                self._emit_inputs(items)
 
     def _paste_via_clipboard(self, text: str) -> None:
-        """剪贴板原子粘贴兜底：带并发代次保护，避免连续长文本粘贴时被前一次恢复覆盖。"""
+        """剪贴板原子粘贴兜底：仅首轮保存原剪贴板，带锁内代次同步防丢原数据与并发覆盖。"""
+        combo_items = build_key_combo_inputs("ctrl+v")
         with self._lock:
             self._clipboard_paste_gen += 1
             my_gen = self._clipboard_paste_gen
+            if not self._clipboard_has_saved:
+                self._saved_clipboard_text = self._get_clipboard_text()
+                self._clipboard_has_saved = True
 
-        prev_text = self._get_clipboard_text()
-        if not self._set_clipboard_text(text):
-            items = encode_unicode_inputs(text)
-            with self._lock:
-                self._emit_inputs(items, {"op": "text", "text": text})
-            return
+            if not self._set_clipboard_text(text):
+                items = encode_unicode_inputs(text)
+                self._emit_inputs(items)
+                self._clipboard_has_saved = False
+                self._saved_clipboard_text = None
+                return
 
-        combo_items = build_key_combo_inputs("ctrl+v")
-        with self._lock:
-            self._emit_inputs(combo_items, {"op": "combo", "name": "ctrl+v"})
+            self._emit_inputs(combo_items)
+            has_restore_target = self._saved_clipboard_text is not None
 
-        if prev_text is not None:
+        if has_restore_target:
             def _restore() -> None:
                 time.sleep(self._clipboard_restore_delay)
                 with self._lock:
                     if self._clipboard_paste_gen != my_gen:
                         return
-                self._set_clipboard_text(prev_text)
+                    saved = self._saved_clipboard_text
+                    self._clipboard_has_saved = False
+                    self._saved_clipboard_text = None
+                    if saved is not None:
+                        self._set_clipboard_text(saved)
 
             threading.Thread(target=_restore, daemon=True).start()
+        else:
+            with self._lock:
+                if self._clipboard_paste_gen == my_gen:
+                    self._clipboard_has_saved = False
 
     @staticmethod
     def _open_clipboard_with_retry(u32: Any, retries: int = 5) -> bool:
@@ -597,8 +613,10 @@ class WinInputInjector:
             if not ptr:
                 k32.GlobalFree(h_mem)
                 return False
-            ctypes.memmove(ptr, raw, len(raw))
-            k32.GlobalUnlock(h_mem)
+            try:
+                ctypes.memmove(ptr, raw, len(raw))
+            finally:
+                k32.GlobalUnlock(h_mem)
             if not u32.SetClipboardData(CF_UNICODETEXT, h_mem):
                 k32.GlobalFree(h_mem)
                 return False
@@ -612,4 +630,4 @@ class WinInputInjector:
         """发送白名单内的功能键或组合键。"""
         items = build_key_combo_inputs(combo_name)
         with self._lock:
-            self._emit_inputs(items, {"op": "combo", "name": combo_name})
+            self._emit_inputs(items)

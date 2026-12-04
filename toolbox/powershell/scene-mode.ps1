@@ -80,9 +80,27 @@ function Resolve-ValidatedProxyServer {
         }
         return $cleaned
     }
-    # 兼容 Windows 分协议高级写法如 http=127.0.0.1:7890;https=127.0.0.1:7890
-    if ($cleaned -match '^(?:[a-z]+=[A-Za-z0-9\.\-]+:\d{1,5})(?:;[a-z]+=[A-Za-z0-9\.\-]+:\d{1,5})*$') {
-        return $cleaned
+    # 兼容 Windows 分协议高级写法如 http=127.0.0.1:7890;https=127.0.0.1:7890（逐段严格校验协议与端口范围）
+    $segments = $cleaned -split ';'
+    if ($segments.Count -gt 0) {
+        $allValid = $true
+        foreach ($seg in $segments) {
+            if ($seg -match '^(?<proto>[A-Za-z]+)=(?<host>[A-Za-z0-9\.\-]+|\[[0-9a-fA-F:]+\]):(?<port>\d{1,5})$') {
+                $segProto = $Matches['proto'].ToLowerInvariant()
+                $segPort = [int]$Matches['port']
+                if ($segProto -notin @("http", "https", "ftp", "socks") -or $segPort -lt 1 -or $segPort -gt 65535) {
+                    if ($segPort -lt 1 -or $segPort -gt 65535) {
+                        throw "代理端口超出有效范围 (1-65535): $segPort"
+                    }
+                    $allValid = $false
+                    break
+                }
+            } else {
+                $allValid = $false
+                break
+            }
+        }
+        if ($allValid) { return $cleaned }
     }
     throw "代理地址格式无效，请使用 host:port（如 127.0.0.1:7890）：$RawServer"
 }
@@ -93,9 +111,11 @@ function Invoke-ProxyMode {
         [string]$ProxyServer
     )
     $regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings"
-    $props = Get-ItemProperty -Path $regPath
-    $currentEnabled = if ($null -ne $props.ProxyEnable) { [int]$props.ProxyEnable -eq 1 } else { $false }
-    $currentServer = if ($props.ProxyServer) { [string]$props.ProxyServer } else { "" }
+    $props = Get-ItemProperty -Path $regPath -ErrorAction SilentlyContinue
+    $proxyEnableProp = if ($props) { $props.PSObject.Properties['ProxyEnable'] } else { $null }
+    $proxyServerProp = if ($props) { $props.PSObject.Properties['ProxyServer'] } else { $null }
+    $currentEnabled = if ($proxyEnableProp -and $null -ne $proxyEnableProp.Value) { [int]$proxyEnableProp.Value -eq 1 } else { $false }
+    $currentServer = if ($proxyServerProp -and $proxyServerProp.Value) { [string]$proxyServerProp.Value } else { "" }
 
     $rawTarget = if (-not [string]::IsNullOrWhiteSpace($ProxyServer)) {
         $ProxyServer
@@ -185,6 +205,22 @@ function Send-AllNotifications {
     }
 }
 
+function Test-SafeAppLaunchPath {
+    <#
+    .SYNOPSIS
+    校验专注模式待启动应用路径，拦截控制字符、UNC 网络路径与危险命令行脚本宿主。
+    #>
+    param([string]$AppPath)
+    if ([string]::IsNullOrWhiteSpace($AppPath)) { return $false }
+    $trimmed = $AppPath.Trim()
+    if ($trimmed -match '[\r\n\t\x00-\x1f]') { return $false }
+    if ($trimmed -match '^\\\\') { return $false }
+    $base = [System.IO.Path]::GetFileNameWithoutExtension($trimmed).ToLowerInvariant()
+    $blockedHosts = @("cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "rundll32", "regsvr32")
+    if ($blockedHosts -contains $base) { return $false }
+    return $true
+}
+
 function Invoke-FocusMode {
     param(
         [int]$DurationMinutes,
@@ -197,27 +233,34 @@ function Invoke-FocusMode {
             45
         }
     }
+    if ($DurationMinutes -gt 1440) {
+        throw "专注防休眠单次时长超出安全上限（0-1440 分钟）：$DurationMinutes"
+    }
 
     if ($ShouldLaunchApps -and $cfg.focus_mode -and $cfg.focus_mode.apps_to_launch) {
         foreach ($appEntry in $cfg.focus_mode.apps_to_launch) {
-            if ($appEntry -is [hashtable] -and -not [string]::IsNullOrWhiteSpace($appEntry.path)) {
-                try {
-                    if ([string]::IsNullOrWhiteSpace($appEntry.args)) {
-                        Start-Process -FilePath ([string]$appEntry.path) | Out-Null
-                    } else {
-                        Start-Process -FilePath ([string]$appEntry.path) -ArgumentList ([string]$appEntry.args) | Out-Null
-                    }
-                    Write-ScriptLog "已启动应用: $($appEntry.path)" -LogName "scene-mode.log"
-                } catch {
-                    Write-ScriptLog "启动失败 ($($appEntry.path)): $($_.Exception.Message)" -LogName "scene-mode.log" -Level "WARN"
+            $appPath = ""
+            $appArgs = ""
+            if ($appEntry -is [hashtable]) {
+                $appPath = if ($appEntry.ContainsKey("path")) { [string]$appEntry.path } else { "" }
+                $appArgs = if ($appEntry.ContainsKey("args")) { [string]$appEntry.args } else { "" }
+            } elseif ($appEntry -is [string]) {
+                $appPath = $appEntry
+            }
+            if ([string]::IsNullOrWhiteSpace($appPath)) { continue }
+            if (-not (Test-SafeAppLaunchPath -AppPath $appPath)) {
+                Write-ScriptLog "安全策略拦截高危启动项 ($appPath)" -LogName "scene-mode.log" -Level "WARN"
+                continue
+            }
+            try {
+                if ([string]::IsNullOrWhiteSpace($appArgs)) {
+                    Start-Process -FilePath $appPath.Trim() | Out-Null
+                } else {
+                    Start-Process -FilePath $appPath.Trim() -ArgumentList $appArgs | Out-Null
                 }
-            } elseif ($appEntry -is [string] -and -not [string]::IsNullOrWhiteSpace($appEntry)) {
-                try {
-                    Start-Process -FilePath $appEntry | Out-Null
-                    Write-ScriptLog "已启动应用: $appEntry" -LogName "scene-mode.log"
-                } catch {
-                    Write-ScriptLog "启动失败 ($appEntry): $($_.Exception.Message)" -LogName "scene-mode.log" -Level "WARN"
-                }
+                Write-ScriptLog "已启动应用: $appPath" -LogName "scene-mode.log"
+            } catch {
+                Write-ScriptLog "启动失败 (${appPath}): $($_.Exception.Message)" -LogName "scene-mode.log" -Level "WARN"
             }
         }
     }
@@ -366,11 +409,19 @@ switch ($Mode) {
     "focus-toggle" {
         if (-not (Stop-BackgroundFocus)) {
             $dur = if ($Minutes -ge 0) { $Minutes } else { 0 }
+            if ($dur -gt 1440) {
+                throw "专注防休眠单次时长超出安全上限（0-1440 分钟）：$dur"
+            }
             $scriptPath = $MyInvocation.MyCommand.Path
             $argList = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$scriptPath`" focus -Minutes $dur"
             if ($LaunchApps) { $argList += " -LaunchApps" }
             if ($NoToast) { $argList += " -NoToast" }
-            Start-Process -FilePath "powershell.exe" -ArgumentList $argList | Out-Null
+            $bgProc = Start-Process -FilePath "powershell.exe" -ArgumentList $argList -PassThru
+            for ($waitIdx = 0; $waitIdx -lt 20; $waitIdx++) {
+                if (Test-Path -LiteralPath $FocusPidFile) { break }
+                if ($bgProc -and $bgProc.HasExited) { break }
+                Start-Sleep -Milliseconds 100
+            }
             Write-ScriptLog "已在后台启动防休眠模式（再次运行 focus-toggle 可关闭）。" -LogName "scene-mode.log" -Level "OK"
         }
     }

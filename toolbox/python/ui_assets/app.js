@@ -13,6 +13,8 @@
   let defaultScanDir = "";
   let cachedClipItems = [];
   let cachedProfiles = [];
+  let cachedDownloadsConfig = null;
+  let cachedSteamDirect = null;
   let cachedAirMouseInfo = null;
   let activeQrTab = "pair";
   let currentColorObj = {
@@ -186,6 +188,16 @@
     }
     if (payload.downloadsDesc) {
       $("downloads-desc").textContent = payload.downloadsDesc;
+    }
+    if (payload.downloadsConfig) {
+      cachedDownloadsConfig = payload.downloadsConfig;
+      renderDownloadsSummary(cachedDownloadsConfig);
+      if ($("dl-dirs-modal-backdrop")?.classList.contains("is-open")) {
+        renderDownloadDirsModal();
+      }
+    }
+    if (payload.steamDirect) {
+      applySteamDirectState(payload.steamDirect);
     }
 
     // 剪贴板守护
@@ -884,10 +896,321 @@
       flashInline("workflow-feedback", text, isError, durationMs || 2200);
     } else if (kind === "disk") {
       flashInline("disk-feedback", text, isError, durationMs || 2600);
+    } else if (kind === "downloads") {
+      flashInline("dl-dir-feedback", text, isError, durationMs || 2800);
+    } else if (kind === "steam") {
+      flashInline("steam-modal-feedback", text, isError, durationMs || 3000);
+      if (text && $("steam-desc")) {
+        $("steam-desc").textContent = text;
+      }
     } else if (kind === "studio") {
       const m = $("studio-result-meta");
       if (m && text) m.textContent = text;
+    } else if (kind === "clipHistory") {
+      flashInline("clip-feedback", text, isError, durationMs || 2200);
+    } else if (kind === "global") {
+      const bar = $("bar-busy");
+      if (bar && text) {
+        bar.textContent = text;
+        bar.hidden = false;
+        setTimeout(() => {
+          if (bar.textContent === text) bar.hidden = true;
+        }, durationMs || 2800);
+      }
     }
+  }
+
+  function renderDownloadsSummary(dlCfg) {
+    const btn = $("btn-dl-dirs");
+    if (!btn || !dlCfg) return;
+    const includeDef = Boolean(dlCfg.includeDefault);
+    const customList = Array.isArray(dlCfg.customDirs) ? dlCfg.customDirs : [];
+    const total = (includeDef ? 1 : 0) + customList.length;
+
+    if (total === 0) {
+      btn.textContent = "整理范围: 未启用目录 · 点击添加";
+      btn.title = "点击打开多目录管理弹窗";
+    } else if (includeDef && customList.length === 0) {
+      btn.textContent = "整理范围: 系统下载 · 添加多目录";
+      btn.title = `当前仅整理: ${dlCfg.defaultDir || "系统下载目录"}（点击添加更多目录）`;
+    } else if (!includeDef && customList.length === 1) {
+      btn.textContent = `整理范围: ${customList[0].name} · 管理目录`;
+      btn.title = `当前整理: ${customList[0].path}`;
+    } else {
+      btn.textContent = `整理范围: 共 ${total} 个目录 · 点击管理`;
+      btn.title = (dlCfg.effectiveDirs || []).join("\n");
+    }
+  }
+
+  function renderDownloadDirsModal() {
+    const dlCfg = cachedDownloadsConfig || {
+      includeDefault: true,
+      defaultDir: "",
+      defaultExists: true,
+      customDirs: [],
+      effectiveDirs: [],
+    };
+
+    const includeDef = Boolean(dlCfg.includeDefault);
+    setToggle($("toggle-dl-default"), includeDef);
+    const defBadge = $("dl-default-status");
+    if (defBadge) {
+      defBadge.textContent = includeDef ? "已启用" : "已停用";
+      defBadge.className = "dl-dir-badge mono" + (includeDef ? "" : " is-off");
+    }
+    const defPathBtn = $("btn-dl-default-open");
+    if (defPathBtn) {
+      defPathBtn.textContent = dlCfg.defaultDir || "未解析";
+      defPathBtn.title = dlCfg.defaultDir ? `点击在资源管理器中打开 ${dlCfg.defaultDir}` : "";
+    }
+
+    const customList = Array.isArray(dlCfg.customDirs) ? dlCfg.customDirs : [];
+    if ($("dl-custom-count")) {
+      $("dl-custom-count").textContent = `${customList.length} 个目录`;
+    }
+    const totalActive = (includeDef ? 1 : 0) + customList.length;
+    setDotState($("dl-dirs-modal-dot"), totalActive > 0 ? "ok" : "warn");
+
+    const listEl = $("dl-custom-dirs-list");
+    if (!listEl) return;
+    listEl.innerHTML = "";
+    if (customList.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "clip-empty";
+      empty.textContent = "暂未添加额外下载目录，可输入路径或点击「浏览」加入浏览器 / IDM / 网盘等目录";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    customList.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "dl-dir-item";
+
+      const info = document.createElement("div");
+      info.className = "dl-dir-info";
+
+      const titleRow = document.createElement("div");
+      titleRow.className = "dl-dir-title-row";
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "dl-dir-name";
+      nameSpan.textContent = item.name || item.path;
+      titleRow.appendChild(nameSpan);
+
+      if (item.exists === false) {
+        const warnTag = document.createElement("span");
+        warnTag.className = "dl-dir-badge mono is-warn";
+        warnTag.textContent = "目录不存在";
+        titleRow.appendChild(warnTag);
+      }
+
+      const pathBtn = document.createElement("button");
+      pathBtn.type = "button";
+      pathBtn.className = "link-btn mono dl-dir-path-btn";
+      pathBtn.textContent = item.path;
+      pathBtn.title = `点击在资源管理器中打开 ${item.path}`;
+      pathBtn.addEventListener("click", () => backend && backend.openDownloadDir(item.path));
+
+      info.appendChild(titleRow);
+      info.appendChild(pathBtn);
+
+      const actions = document.createElement("div");
+      actions.className = "dl-dir-item-actions";
+
+      const rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "mini-icon-btn is-danger";
+      rmBtn.title = "从整理列表移除（不会删除本地文件）";
+      rmBtn.textContent = "×";
+      rmBtn.addEventListener("click", () => {
+        if (!backend) return;
+        backend.removeDownloadDir(item.path, (resStr) => {
+          const res = parsePayload(resStr);
+          if (res && res.downloadsConfig) {
+            cachedDownloadsConfig = res.downloadsConfig;
+            renderDownloadsSummary(cachedDownloadsConfig);
+            renderDownloadDirsModal();
+            flashInline("dl-dir-feedback", "已从整理列表移除", false, 1800);
+          }
+        });
+      });
+
+      actions.appendChild(rmBtn);
+      row.appendChild(info);
+      row.appendChild(actions);
+      listEl.appendChild(row);
+    });
+  }
+
+  function openDownloadDirsModal() {
+    renderDownloadDirsModal();
+    const fb = $("dl-dir-feedback");
+    if (fb) fb.hidden = true;
+    const backdrop = $("dl-dirs-modal-backdrop");
+    if (!backdrop) return;
+    backdrop.setAttribute("aria-hidden", "false");
+    backdrop.classList.add("is-open");
+  }
+
+  function closeDownloadDirsModal() {
+    const backdrop = $("dl-dirs-modal-backdrop");
+    if (!backdrop || !backdrop.classList.contains("is-open")) return;
+    backdrop.classList.remove("is-open");
+    backdrop.setAttribute("aria-hidden", "true");
+  }
+
+  function applySteamDirectState(payload) {
+    const data = parsePayload(payload);
+    if (!data) return;
+    cachedSteamDirect = Object.assign({}, cachedSteamDirect || {}, data);
+    const enabled = Boolean(cachedSteamDirect.enabled);
+    const hasVirt = Boolean(cachedSteamDirect.hasVirtual);
+    const virtList = Array.isArray(cachedSteamDirect.virtualNames) ? cachedSteamDirect.virtualNames : [];
+    const physAlias = cachedSteamDirect.physicalAlias || "";
+    const fakeDetected = Boolean(cachedSteamDirect.fakeIpDetected);
+
+    setDotState($("steam-dot"), enabled ? "ok" : fakeDetected ? "warn" : "");
+    setToggle($("toggle-steam"), enabled);
+    if ($("steam-state")) {
+      $("steam-state").textContent = enabled ? "物理直连中" : "未开启";
+    }
+    if ($("steam-desc")) {
+      if (enabled) {
+        $("steam-desc").textContent = physAlias
+          ? `已绑定 ${physAlias} 直连 (${cachedSteamDirect.domainCount || 0} 节点 · 0 VPN 流量)`
+          : "物理宽带直连分流已启用";
+      } else if (hasVirt && fakeDetected) {
+        $("steam-desc").textContent = `检测到 ${virtList[0] || "虚拟网卡"} 正接管 Steam 下载`;
+      } else {
+        $("steam-desc").textContent = "开启虚拟网卡时绕过 VPN，走物理宽带下载";
+      }
+    }
+    if ($("steam-direct-modal-backdrop")?.classList.contains("is-open")) {
+      renderSteamDirectModal();
+    }
+  }
+
+  function renderSteamDirectModal() {
+    const data = cachedSteamDirect || {};
+    const enabled = Boolean(data.enabled);
+    setDotState($("steam-modal-dot"), enabled ? "ok" : data.fakeIpDetected ? "warn" : "");
+
+    if ($("steam-phys-info")) {
+      $("steam-phys-info").textContent = data.physicalAlias
+        ? `${data.physicalAlias} (${data.physicalGateway || "-"})`
+        : "未检测到物理默认网关";
+    }
+    if ($("steam-virt-info")) {
+      const virtNames = Array.isArray(data.virtualNames) && data.virtualNames.length > 0 ? data.virtualNames.join(", ") : "";
+      if (virtNames) {
+        $("steam-virt-info").textContent = `${virtNames}${data.fakeIpDetected ? " · Fake-IP 拦截中" : ""}`;
+      } else {
+        $("steam-virt-info").textContent = data.fakeIpDetected ? "Fake-IP 已接管" : "未检测到活跃 VPN/TUN";
+      }
+    }
+
+    const modalToggleBtn = $("btn-steam-modal-toggle");
+    if (modalToggleBtn) {
+      modalToggleBtn.textContent = enabled ? "关闭物理直连" : "开启物理直连";
+      modalToggleBtn.className = `btn ${enabled ? "btn-danger" : "btn-primary"} btn-sm`;
+    }
+
+    const discList = Array.isArray(data.discoveredDomains) ? data.discoveredDomains : [];
+    if ($("steam-domain-count")) {
+      $("steam-domain-count").textContent = String(data.domainCount || discList.length || 0);
+    }
+
+    const listEl = $("steam-verify-list");
+    if (!listEl) return;
+    listEl.innerHTML = "";
+
+    const checks = Array.isArray(data.checks) ? data.checks : [];
+    if ($("steam-verify-summary")) {
+      if (checks.length > 0) {
+        const physOk = checks.filter((c) => c.viaPhysical).length;
+        $("steam-verify-summary").textContent =
+          physOk === checks.length ? `${physOk}/${checks.length} 节点全部物理直连` : `${physOk}/${checks.length} 物理直连`;
+      } else {
+        $("steam-verify-summary").textContent = "点击「实时核验出口」刷新";
+      }
+    }
+
+    if (checks.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "clip-empty";
+      empty.textContent = data.probeDomain && data.probeIp
+        ? `当前探测 ${data.probeDomain} -> ${data.probeIp}，点击「实时核验出口」查看完整出口链路`
+        : "点击「实时核验出口」检测各 Steam 下载节点实际出口网卡";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    checks.forEach((item) => {
+      const row = document.createElement("div");
+      row.className = "steam-verify-row";
+
+      const domSpan = document.createElement("span");
+      domSpan.className = "steam-verify-domain mono";
+      domSpan.textContent = item.domain || "";
+      domSpan.title = item.domain || "";
+
+      const ipSpan = document.createElement("span");
+      ipSpan.className = "steam-verify-ip mono";
+      ipSpan.textContent = item.ip || "解析失败";
+
+      const badge = document.createElement("span");
+      badge.className = "dl-dir-badge mono" + (item.viaPhysical ? "" : " is-warn");
+      if (item.viaPhysical) {
+        badge.textContent = `物理直连 (${item.egressAlias || "物理网卡"})`;
+      } else if (item.isFakeIp) {
+        badge.textContent = `走虚拟网卡 (${item.egressAlias || "Fake-IP"})`;
+      } else {
+        badge.textContent = item.egressAlias ? `经 ${item.egressAlias}` : "未直连";
+      }
+
+      row.appendChild(domSpan);
+      row.appendChild(ipSpan);
+      row.appendChild(badge);
+      listEl.appendChild(row);
+    });
+  }
+
+  function openSteamDirectModal() {
+    renderSteamDirectModal();
+    const fb = $("steam-modal-feedback");
+    if (fb) fb.hidden = true;
+    const backdrop = $("steam-direct-modal-backdrop");
+    if (!backdrop) return;
+    backdrop.setAttribute("aria-hidden", "false");
+    backdrop.classList.add("is-open");
+    if (backend && typeof backend.verifySteamDirect === "function") {
+      backend.verifySteamDirect();
+    }
+  }
+
+  function closeSteamDirectModal() {
+    const backdrop = $("steam-direct-modal-backdrop");
+    if (!backdrop || !backdrop.classList.contains("is-open")) return;
+    backdrop.classList.remove("is-open");
+    backdrop.setAttribute("aria-hidden", "true");
+  }
+
+  function submitAddDownloadDir(rawPath) {
+    if (!backend) return;
+    backend.addDownloadDir(rawPath || "", (resStr) => {
+      const res = parsePayload(resStr);
+      if (!res) return;
+      if (res.downloadsConfig) {
+        cachedDownloadsConfig = res.downloadsConfig;
+        renderDownloadsSummary(cachedDownloadsConfig);
+        renderDownloadDirsModal();
+      }
+      if (res.ok) {
+        if ($("dl-dir-input")) $("dl-dir-input").value = "";
+        flashInline("dl-dir-feedback", res.message || "已添加下载目录", false, 2200);
+      } else {
+        flashInline("dl-dir-feedback", res.error || "添加目录失败", true, 3200);
+      }
+    });
   }
 
   function openConfirmModal(payload) {
@@ -942,8 +1265,9 @@
     if (!cachedAirMouseInfo || !cachedAirMouseInfo.running) return;
     const mode = cachedAirMouseInfo.transportMode || cachedAirMouseInfo.mode || "dual";
     const isBtOnly = mode === "bluetooth";
+    const isDual = mode === "dual";
     $("qr-mode-bt").classList.toggle("is-active", isBtOnly);
-    $("qr-mode-dual").classList.toggle("is-active", !isBtOnly);
+    $("qr-mode-dual").classList.toggle("is-active", isDual);
 
     const hasSetup = Boolean(cachedAirMouseInfo.setupUrl);
     const viewTabs = $("qr-view-tabs");
@@ -975,44 +1299,68 @@
     } else if (isBtOnly) {
       $("qr-modal-hint").textContent = `${btLine} · 纯蓝牙隔离模式已开启，不开放任何校园网端口。请在手机点「蓝牙」一键直连。`;
       $("qr-modal-url").textContent = `蓝牙名称: ${cachedAirMouseInfo.btName || "请先打开 Windows 蓝牙"}\n蓝牙 MAC: ${cachedAirMouseInfo.btMac || "-"}\n通道号  : ${cachedAirMouseInfo.btChannel || "-"}`;
+    } else if (mode === "wifi") {
+      $("qr-modal-hint").textContent = `仅加密 Wi-Fi 模式${secLine ? " · " + secLine : ""}${cachedAirMouseInfo.tlsEnabled ? " · WSS 证书指纹钉扎" : ""}`;
+      $("qr-modal-url").textContent = cachedAirMouseInfo.pairUrl || "";
     } else {
       $("qr-modal-hint").textContent = `${btLine}${secLine ? " · " + secLine : ""}${cachedAirMouseInfo.tlsEnabled ? " · WSS 证书指纹钉扎" : ""}`;
       $("qr-modal-url").textContent = cachedAirMouseInfo.pairUrl || btLine;
     }
   }
 
-  function openAirMouseModal(autoStartIfStopped = true) {
+  let airMousePollSeq = 0;
+
+  function applyAirMousePairingPayload(raw) {
+    const info = parsePayload(raw);
+    if (!info) return null;
+    if (info.running) {
+      cachedAirMouseInfo = info;
+      activeQrTab = "pair";
+      renderAirMouseModal();
+      const backdrop = $("qr-modal-backdrop");
+      backdrop.setAttribute("aria-hidden", "false");
+      backdrop.classList.add("is-open");
+    }
+    return info;
+  }
+
+  function openAirMouseModal(autoStartIfStopped = true, retryOnStopped = false) {
     if (!backend) return;
+    const mySeq = ++airMousePollSeq;
     const pollInfo = (retriesLeft) => {
-      backend.getAirMousePairingInfo((raw) => {
-        const info = parsePayload(raw);
-        if (info && info.running) {
-          cachedAirMouseInfo = info;
-          activeQrTab = "pair";
-          renderAirMouseModal();
-          const backdrop = $("qr-modal-backdrop");
-          backdrop.setAttribute("aria-hidden", "false");
-          backdrop.classList.add("is-open");
-          return;
-        }
-        if (retriesLeft > 0) {
-          setTimeout(() => pollInfo(retriesLeft - 1), 350);
-        }
-      });
+      if (mySeq !== airMousePollSeq) return;
+      const ask = () => {
+        backend.getAirMousePairingInfo((raw) => {
+          if (mySeq !== airMousePollSeq) return;
+          const info = applyAirMousePairingPayload(raw);
+          if (info && info.running) return;
+          if (retriesLeft > 0) {
+            setTimeout(() => pollInfo(retriesLeft - 1), 350);
+          } else {
+            const errMsg = (info && info.error) || "空中飞鼠服务启动或切换超时，请查看输出日志";
+            handleFeedback({ kind: "global", text: errMsg, isError: true, durationMs: 3600 });
+            if ($("qr-modal-backdrop")?.classList.contains("is-open")) {
+              $("qr-modal-hint").textContent = errMsg;
+            }
+          }
+        });
+      };
+      ask();
     };
 
     backend.getAirMousePairingInfo((raw) => {
-      const info = parsePayload(raw);
+      if (mySeq !== airMousePollSeq) return;
+      const info = applyAirMousePairingPayload(raw);
       if (info && info.running) {
-        cachedAirMouseInfo = info;
-        activeQrTab = "pair";
-        renderAirMouseModal();
-        const backdrop = $("qr-modal-backdrop");
-        backdrop.setAttribute("aria-hidden", "false");
-        backdrop.classList.add("is-open");
-      } else if (autoStartIfStopped && info && info.available) {
+        return;
+      }
+      if (autoStartIfStopped && info && info.available) {
         backend.toggleAirMouse();
-        pollInfo(12);
+        pollInfo(14);
+      } else if (retryOnStopped) {
+        pollInfo(14);
+      } else if (info && info.error) {
+        handleFeedback({ kind: "global", text: info.error, isError: true, durationMs: 3200 });
       }
     });
   }
@@ -1132,9 +1480,53 @@
     });
     $("btn-ahk").addEventListener("click", () => backend && backend.launchOrInstallAhk());
 
+    $("btn-dl-dirs")?.addEventListener("click", openDownloadDirsModal);
     $("btn-dl-dry").addEventListener("click", () => backend && backend.runDownloads(true));
     $("btn-dl-run").addEventListener("click", () => backend && backend.runDownloads(false));
     $("toggle-task").addEventListener("click", () => backend && backend.toggleDownloadTask());
+
+    $("btn-dl-default-open")?.addEventListener("click", () => {
+      if (backend && cachedDownloadsConfig) {
+        backend.openDownloadDir(cachedDownloadsConfig.defaultDir || "");
+      }
+    });
+    $("toggle-dl-default")?.addEventListener("click", () => {
+      if (!backend) return;
+      const next = !(cachedDownloadsConfig ? Boolean(cachedDownloadsConfig.includeDefault) : true);
+      backend.setIncludeDefaultDownloads(next, (resStr) => {
+        const res = parsePayload(resStr);
+        if (res && res.downloadsConfig) {
+          cachedDownloadsConfig = res.downloadsConfig;
+          renderDownloadsSummary(cachedDownloadsConfig);
+          renderDownloadDirsModal();
+        }
+        if (res && res.message) {
+          flashInline("dl-dir-feedback", res.message, false, 2000);
+        }
+      });
+    });
+    $("btn-dl-dir-browse")?.addEventListener("click", () => {
+      if (!backend) return;
+      backend.pickDownloadDir((folder) => {
+        if (folder) {
+          if ($("dl-dir-input")) $("dl-dir-input").value = folder;
+          submitAddDownloadDir(folder);
+        }
+      });
+    });
+    $("btn-dl-dir-add")?.addEventListener("click", () => {
+      submitAddDownloadDir($("dl-dir-input")?.value || "");
+    });
+    $("dl-dir-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        submitAddDownloadDir($("dl-dir-input").value);
+      }
+    });
+    $("dl-dirs-close-btn")?.addEventListener("click", closeDownloadDirsModal);
+    $("dl-dirs-modal-backdrop")?.addEventListener("click", (e) => {
+      if (e.target === $("dl-dirs-modal-backdrop")) closeDownloadDirsModal();
+    });
 
     const portInput = $("port-input");
     portInput.addEventListener("input", () => {
@@ -1151,6 +1543,47 @@
     });
     $("btn-port-inspect").addEventListener("click", () => backend && backend.inspectPort(portInput.value));
     $("btn-port-kill").addEventListener("click", () => backend && backend.killPort(portInput.value));
+
+    $("toggle-steam")?.addEventListener("click", () => {
+      if (!backend || typeof backend.toggleSteamDirect !== "function") return;
+      const curOn = cachedSteamDirect ? Boolean(cachedSteamDirect.enabled) : false;
+      backend.toggleSteamDirect(!curOn);
+    });
+    $("btn-steam-detail")?.addEventListener("click", openSteamDirectModal);
+    $("btn-steam-modal-toggle")?.addEventListener("click", () => {
+      if (!backend || typeof backend.toggleSteamDirect !== "function") return;
+      const curOn = cachedSteamDirect ? Boolean(cachedSteamDirect.enabled) : false;
+      backend.toggleSteamDirect(!curOn);
+    });
+    $("btn-steam-sync")?.addEventListener("click", () => backend && backend.syncSteamDirectNodes && backend.syncSteamDirectNodes());
+    $("btn-steam-verify")?.addEventListener("click", () => backend && backend.verifySteamDirect && backend.verifySteamDirect());
+    $("btn-steam-toggle-yaml")?.addEventListener("click", () => {
+      const box = $("steam-yaml-preview");
+      if (!box) return;
+      if (box.hidden && backend && typeof backend.getSteamDirectMihomoYaml === "function") {
+        backend.getSteamDirectMihomoYaml((yamlText) => {
+          box.textContent = yamlText || "";
+          box.hidden = false;
+          $("btn-steam-toggle-yaml").textContent = "收起 Mihomo 规则";
+        });
+      } else {
+        box.hidden = true;
+        $("btn-steam-toggle-yaml").textContent = "查看 Mihomo 永久直连规则";
+      }
+    });
+    $("btn-steam-copy-yaml")?.addEventListener("click", () => {
+      if (!backend || typeof backend.getSteamDirectMihomoYaml !== "function") return;
+      backend.getSteamDirectMihomoYaml((yamlText) => {
+        if (yamlText) {
+          backend.copyText(yamlText);
+          flashInline("steam-modal-feedback", "已复制 Clash / Mihomo 永久直连规则到剪贴板", false, 2400);
+        }
+      });
+    });
+    $("steam-modal-close")?.addEventListener("click", closeSteamDirectModal);
+    $("steam-direct-modal-backdrop")?.addEventListener("click", (e) => {
+      if (e.target === $("steam-direct-modal-backdrop")) closeSteamDirectModal();
+    });
 
     // 系统集成视图
     $("toggle-ctx").addEventListener("click", () => backend && backend.toggleContextMenu());
@@ -1355,12 +1788,12 @@
     $("qr-mode-bt").addEventListener("click", () => {
       if (!backend) return;
       backend.setAirMouseMode("bluetooth");
-      setTimeout(() => openAirMouseModal(false), 650);
+      setTimeout(() => openAirMouseModal(false, true), 350);
     });
     $("qr-mode-dual").addEventListener("click", () => {
       if (!backend) return;
       backend.setAirMouseMode("dual");
-      setTimeout(() => openAirMouseModal(false), 650);
+      setTimeout(() => openAirMouseModal(false, true), 350);
     });
     $("qr-tab-pair").addEventListener("click", () => {
       activeQrTab = "pair";
@@ -1373,7 +1806,11 @@
     $("qr-copy-url").addEventListener("click", () => {
       const urlText = $("qr-modal-url").textContent || "";
       if (backend && urlText) {
-        backend.copyText(urlText);
+        if (typeof backend.copySensitiveText === "function") {
+          backend.copySensitiveText(urlText);
+        } else {
+          backend.copyText(urlText);
+        }
         $("qr-copy-url").textContent = "已复制";
         setTimeout(() => { $("qr-copy-url").textContent = "复制连接信息"; }, 1200);
       }
@@ -1382,6 +1819,20 @@
 
     // 全局快捷键
     document.addEventListener("keydown", (e) => {
+      if ($("steam-direct-modal-backdrop")?.classList.contains("is-open")) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeSteamDirectModal();
+        }
+        return;
+      }
+      if ($("dl-dirs-modal-backdrop")?.classList.contains("is-open")) {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          closeDownloadDirsModal();
+        }
+        return;
+      }
       if ($("qr-modal-backdrop").classList.contains("is-open")) {
         if (e.key === "Escape") {
           e.preventDefault();
@@ -1446,6 +1897,7 @@
     else if (eventName === "studioResultReady") renderStudioResult(payload);
     else if (eventName === "sysMetricsUpdated") renderSysMetrics(payload);
     else if (eventName === "diskScanReady") renderDiskScan(payload);
+    else if (eventName === "steamDirectChanged") applySteamDirectState(payload);
   };
 
   function initChannel() {
@@ -1456,6 +1908,9 @@
       backend = channel.objects.backend;
       backend.getInitialState((jsonStr) => {
         applyState(jsonStr);
+        if (typeof backend.refreshSteamDirect === "function") {
+          backend.refreshSteamDirect();
+        }
       });
     });
   }

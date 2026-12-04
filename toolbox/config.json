@@ -49,7 +49,9 @@
     "window_opacity": 0.95
   },
   "downloads": {
+    "include_default_downloads": true,
     "target_dir": "",
+    "target_dirs": [],
     "expire_installer_days": 30,
     "min_file_age_minutes": 5
   },
@@ -98,5 +100,10 @@
       "dir": "../air_mouse",
       "mode": "dual"
     }
+  },
+  "steam_direct": {
+    "dns_servers": ["223.5.5.5", "119.29.29.29"],
+    "extra_domains": [],
+    "bypass_system_proxy": true
   }
 }

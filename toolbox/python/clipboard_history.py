@@ -8,9 +8,10 @@ import json
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Any
 
-from common_config import ROOT_DIR
+from common_config import ROOT_DIR, atomic_write_text
 
 
 DEFAULT_HISTORY_PATH = ROOT_DIR / "logs" / "clipboard_history.json"
@@ -22,6 +23,12 @@ _SENSITIVE_PATTERNS = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{24,}\b"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{12,}\b"),
+    re.compile(r"\bAT_[A-Za-z0-9_]{16,}\b"),
+    re.compile(r"[?&](?:token|access_token|secret|api_key)=[^&\s]{4,}", re.IGNORECASE),
+    re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{12,}=*"),
+    re.compile(r"://[^/\s:@]+:[^/\s@]+@"),
+    re.compile(r"(?i)(?:password|passwd|pwd)\s*[:=]\s*\S{4,}"),
+    re.compile(r"\bfp=[0-9a-fA-F]{64}\b"),
 )
 _URL_HINT_RE = re.compile(r"^https?://\S+$", re.IGNORECASE)
 
@@ -95,21 +102,31 @@ class ClipboardHistoryStore:
             self._items = []
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(self._items, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(self.path)
+        atomic_write_text(
+            self.path,
+            json.dumps(self._items, ensure_ascii=False, indent=2),
+            restrict_acl=True,
+        )
+
+    @staticmethod
+    def _sort_key(item: dict[str, Any]) -> tuple[int, float, str]:
+        pinned = 1 if item.get("pinned") else 0
+        try:
+            uts = float(item.get("updated_ts", 0.0) or 0.0)
+        except (ValueError, TypeError):
+            uts = 0.0
+        return (pinned, uts, str(item.get("timestamp", "")))
 
     def _trim(self) -> None:
-        """超出上限时优先保留置顶条目，仅淘汰最旧的未置顶记录。"""
+        """超出上限时优先保留置顶条目，仅淘汰最旧的未置顶记录（数值 updated_ts 排序不跨年错乱）。"""
+        self._items.sort(key=self._sort_key, reverse=True)
         if len(self._items) <= self.max_items:
             return
         pinned = [x for x in self._items if x.get("pinned")]
         unpinned = [x for x in self._items if not x.get("pinned")]
         keep_unpinned = max(0, self.max_items - len(pinned))
         kept = pinned + unpinned[:keep_unpinned]
-        # 恢复排序：置顶靠前，其次按最近时间倒序
-        kept.sort(key=lambda x: (1 if x.get("pinned") else 0, str(x.get("timestamp", ""))), reverse=True)
+        kept.sort(key=self._sort_key, reverse=True)
         self._items = kept
 
     def add(self, text: str) -> dict[str, Any] | None:
@@ -122,7 +139,9 @@ class ClipboardHistoryStore:
             return None
 
         item_id = hashlib.sha1(text.encode("utf-8", errors="ignore")).hexdigest()[:16]
-        now_str = datetime.now().strftime("%m-%d %H:%M:%S")
+        now_dt = datetime.now()
+        now_str = now_dt.strftime("%m-%d %H:%M:%S")
+        now_ts = time.time()
         with self._lock:
             existing_pinned = False
             filtered: list[dict[str, Any]] = []
@@ -138,14 +157,11 @@ class ClipboardHistoryStore:
                 "preview": _make_preview(text),
                 "pinned": existing_pinned,
                 "timestamp": now_str,
+                "updated_ts": now_ts,
                 "length": len(text),
                 "kind": classify_clip_kind(text),
             }
             self._items = [entry] + filtered
-            self._items.sort(
-                key=lambda x: (1 if x.get("pinned") else 0, x is entry, str(x.get("timestamp", ""))),
-                reverse=True,
-            )
             self._trim()
             self._save()
             return dict(entry)
@@ -178,10 +194,7 @@ class ClipboardHistoryStore:
                 if item.get("id") == item_id:
                     new_state = not bool(item.get("pinned"))
                     item["pinned"] = new_state
-                    self._items.sort(
-                        key=lambda x: (1 if x.get("pinned") else 0, str(x.get("timestamp", ""))),
-                        reverse=True,
-                    )
+                    self._items.sort(key=self._sort_key, reverse=True)
                     self._save()
                     return new_state
         return None

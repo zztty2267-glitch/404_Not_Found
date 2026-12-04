@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from common_config import ROOT_DIR, load_config
+from common_config import ROOT_DIR, atomic_write_text, load_config
 
 
 AHK_CONFIG_TSV = ROOT_DIR / "ahk" / "ahk_config.tsv"
@@ -30,7 +30,6 @@ def _escape_tsv_value(value: str) -> str:
 
 def _write_tsv_mapping(path: Path, mapping: dict[str, str]) -> Path:
     """将键值对映射原子写入纯 UTF-8（无 BOM）TSV 文件。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
     for key, val in mapping.items():
         clean_key = key.strip().replace("\t", "").replace("\r", "").replace("\n", "")
@@ -38,10 +37,7 @@ def _write_tsv_mapping(path: Path, mapping: dict[str, str]) -> Path:
             continue
         lines.append(f"{clean_key}\t{_escape_tsv_value(val)}")
 
-    tmp_path = path.with_suffix(".tsv.tmp")
-    tmp_path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-    tmp_path.replace(path)
-    return path
+    return atomic_write_text(path, "\n".join(lines) + ("\n" if lines else ""))
 
 
 def sync_ahk_settings(

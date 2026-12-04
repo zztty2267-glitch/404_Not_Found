@@ -20,6 +20,19 @@ function Assert-True {
     }
 }
 
+function Read-CapturedStreamText {
+    param([string]$FilePath)
+    if (-not (Test-Path -LiteralPath $FilePath)) { return "" }
+    $bytes = [System.IO.File]::ReadAllBytes($FilePath)
+    if ($bytes.Length -eq 0) { return "" }
+    try {
+        $strictUtf8 = New-Object System.Text.UTF8Encoding($false, $true)
+        return $strictUtf8.GetString($bytes)
+    } catch {
+        return [System.Text.Encoding]::Default.GetString($bytes)
+    }
+}
+
 function Invoke-PsSubprocess {
     param([string[]]$FileArgs)
     $argStr = "-NoProfile -ExecutionPolicy Bypass " + ($FileArgs -join " ")
@@ -28,8 +41,8 @@ function Invoke-PsSubprocess {
     try {
         $p = Start-Process -FilePath "powershell.exe" -ArgumentList $argStr -Wait -PassThru -NoNewWindow `
             -RedirectStandardOutput $stdoutFile -RedirectStandardError $stderrFile
-        $outText = if (Test-Path $stdoutFile) { Get-Content -LiteralPath $stdoutFile -Raw -Encoding UTF8 } else { "" }
-        $errText = if (Test-Path $stderrFile) { Get-Content -LiteralPath $stderrFile -Raw -Encoding UTF8 } else { "" }
+        $outText = Read-CapturedStreamText -FilePath $stdoutFile
+        $errText = Read-CapturedStreamText -FilePath $stderrFile
         return [PSCustomObject]@{
             ExitCode = $p.ExitCode
             StdOut   = [string]$outText
@@ -77,6 +90,8 @@ Assert-True ($null -ne $cfg.proxy -and -not [string]::IsNullOrWhiteSpace($cfg.pr
 Assert-True (Test-IsHighRiskPath -Path "C:\") "高危护栏拦截盘符根目录 C:\"
 Assert-True (Test-IsHighRiskPath -Path $RootDir) "高危护栏拦截工具仓库自身目录"
 Assert-True (Test-IsHighRiskPath -Path $env:SystemRoot) "高危护栏拦截 Windows 系统目录"
+Assert-True (Test-IsHighRiskPath -Path (Join-Path $env:SystemRoot "System32")) "高危护栏子树拦截 System32"
+Assert-True (Test-IsHighRiskPath -Path (Join-Path $RootDir "python")) "高危护栏子树拦截仓库子目录 python"
 
 $sandbox = Join-Path ([System.IO.Path]::GetTempPath()) ("convient_adv_test_" + [guid]::NewGuid().ToString("N").Substring(0, 8))
 New-Item -ItemType Directory -Path $sandbox -Force | Out-Null
@@ -115,6 +130,32 @@ try {
     Assert-True (Test-Path -LiteralPath $partFile) ".crdownload 文件未被误移动"
     Assert-True (Test-Path -LiteralPath $hiddenFile) "Hidden 隐藏文件未被误移动"
 
+    # 3.3 多下载目录协同整理（各自归类互不混合 + 高危路径混入拦截）
+    $dlDirA = Join-Path $sandbox "DownloadsBrowser"
+    $dlDirB = Join-Path $sandbox "DownloadsIDM"
+    New-Item -ItemType Directory -Path $dlDirA -Force | Out-Null
+    New-Item -ItemType Directory -Path $dlDirB -Force | Out-Null
+    $imgA = Join-Path $dlDirA "banner.png"
+    $zipB = Join-Path $dlDirB "sdk.7z"
+    Set-Content -LiteralPath $imgA -Value "png" -Encoding UTF8
+    Set-Content -LiteralPath $zipB -Value "7z" -Encoding UTF8
+
+    & $orgScript -TargetDirs @($dlDirA, $dlDirB) -MinAgeMinutes 0 -ExpireDays 0 -DryRun | Out-Null
+    Assert-True ((Test-Path -LiteralPath $imgA) -and (Test-Path -LiteralPath $zipB)) "多目录 DryRun 模式下双目录原文件均保持不动"
+
+    & $orgScript -TargetDirs @($dlDirA, $dlDirB) -MinAgeMinutes 0 -ExpireDays 0 | Out-Null
+    Assert-True (Test-Path -LiteralPath (Join-Path $dlDirA "图片素材\banner.png")) "多目录分拣：目录 A 图片已独立归类至 A\图片素材"
+    Assert-True (-not (Test-Path -LiteralPath (Join-Path $dlDirA "压缩包\sdk.7z"))) "多目录分拣：目录 B 文件未串入目录 A"
+    Assert-True (Test-Path -LiteralPath (Join-Path $dlDirB "压缩包\sdk.7z")) "多目录分拣：目录 B 压缩包已独立归类至 B\压缩包"
+
+    $multiBlocked = $false
+    try {
+        & $orgScript -TargetDirs @($dlDirA, "C:\") -DryRun | Out-Null
+    } catch {
+        if ($_.Exception.Message -match "安全护栏拦截") { $multiBlocked = $true }
+    }
+    Assert-True $multiBlocked "多目录模式下混入高危路径 C:\ 明确被安全护栏拦截"
+
     Write-Host "`n=== 4. 对抗性测试：右键工具动作与 Junction/方括号路径防御 (actions.ps1) ===" -ForegroundColor Cyan
     $actionsScript = Join-Path $RootDir "powershell\context-menu\actions.ps1"
 
@@ -152,6 +193,16 @@ try {
     Assert-True ($emptyList.Count -eq 2) "准确识别 2 层合法空目录 (a 和 a\[SubEmpty])，忽略软链接与隐藏目录"
     Assert-True (-not ($emptyScanOut -match "DoNotDeleteEmpty")) "严格阻断 Junction 穿透，外部空目录受保护"
     Assert-True (-not ($emptyScanOut -match "\.hidden_empty")) "隐藏空目录被安全跳过"
+    Assert-True (Test-IsHighRiskPath -Path $junctionPath) "高危护栏识别并拦截 Junction 重解析点"
+
+    # 4.2b 0/1 个空目录在 StrictMode 下不得因管道解包崩溃
+    $zeroEmptyRoot = Join-Path $sandbox "ZeroEmptyRoot"
+    $oneEmptyRoot = Join-Path $sandbox "OneEmptyRoot"
+    New-Item -ItemType Directory -Path $zeroEmptyRoot, (Join-Path $oneEmptyRoot "only_one") -Force | Out-Null
+    $resZero = (& $actionsScript -Action CleanEmptyDirs -Path $zeroEmptyRoot -DryRun) | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $resZero.Trim() -eq "") "CleanEmptyDirs 兼容 0 个空目录无 StrictMode 崩溃"
+    $resOne = (& $actionsScript -Action CleanEmptyDirs -Path $oneEmptyRoot -DryRun) | Out-String
+    Assert-True ($LASTEXITCODE -eq 0 -and $resOne -match "only_one") "CleanEmptyDirs 兼容 1 个空目录无 StrictMode 崩溃"
 
     # 4.3 高危路径 C:\ 拒绝清理（验证确实命中安全护栏而不是路径解析异常）
     $resCleanRoot = Invoke-PsSubprocess @("-File", "`"$actionsScript`"", "-Action", "CleanEmptyDirs", "-Path", "`"C:\\`"", "-DryRun")
@@ -177,9 +228,11 @@ try {
     $proxyOut = (& $sceneScript -Mode proxy -SubAction status | Out-String)
     Assert-True ($proxyOut -match "当前系统代理状态") "scene-mode proxy status 正常返回状态"
 
-    # 6.1 拦截非法代理端口，不修改系统代理
+    # 6.1 拦截非法代理端口（含分协议超界端口），不修改系统代理
     $resBadProxy = Invoke-PsSubprocess @("-File", "`"$sceneScript`"", "-Mode", "proxy", "-SubAction", "on", "-Server", "`"127.0.0.1:99999`"", "-NoToast")
     Assert-True ($resBadProxy.ExitCode -ne 0 -and ($resBadProxy.StdErr -match "有效范围")) "拦截非法代理端口 127.0.0.1:99999"
+    $resBadProtoProxy = Invoke-PsSubprocess @("-File", "`"$sceneScript`"", "-Mode", "proxy", "-SubAction", "on", "-Server", "`"http=127.0.0.1:99999;https=127.0.0.1:7890`"", "-NoToast")
+    Assert-True ($resBadProtoProxy.ExitCode -ne 0 -and ($resBadProtoProxy.StdErr -match "有效范围")) "拦截分协议非法代理端口 http=127.0.0.1:99999"
 
     # 6.2 模拟 PID 复用：假 PID 文件指向一个正在睡眠的无关 powershell 进程（错误的 start_ticks）
     $decoyProc = Start-Process -FilePath "powershell.exe" -ArgumentList "-NoProfile -Command Start-Sleep -Seconds 20" -WindowStyle Hidden -PassThru
@@ -230,6 +283,23 @@ try {
 
     $resBadCmd = Invoke-PsSubprocess @("-File", "`"$cboxScript`"", "unknown_invalid_cmd")
     Assert-True ($resBadCmd.ExitCode -ne 0) "cbox 传入未知命令时返回非 0 退出码"
+
+    # 7.1 命名开关与位置参数转发兼容性校验
+    $cboxDlDir = Join-Path $sandbox "CboxDl"
+    New-Item -ItemType Directory -Path $cboxDlDir -Force | Out-Null
+    Set-Content -LiteralPath (Join-Path $cboxDlDir "note.pdf") -Value "pdf" -Encoding UTF8
+    $cboxDlOut = (& $cboxScript clean-downloads -TargetDir $cboxDlDir -MinAgeMinutes 0 -DryRun | Out-String)
+    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath (Join-Path $cboxDlDir "note.pdf"))) "cbox clean-downloads -TargetDir ... -DryRun 命名开关转发正常"
+
+    $cboxListener = New-Object System.Net.Sockets.TcpListener ([System.Net.IPAddress]::Loopback, 0)
+    $cboxListener.Start()
+    $cboxPort = ([System.Net.IPEndPoint]$cboxListener.LocalEndpoint).Port
+    try {
+        $cboxPortOut = (& $cboxScript port $cboxPort -DryRun | Out-String)
+        Assert-True ($LASTEXITCODE -eq 0 -and $cboxPortOut -match "$PID") "cbox port <port> -DryRun 开关参数转发定位准确"
+    } finally {
+        $cboxListener.Stop()
+    }
 } finally {
     if (Test-Path -LiteralPath $sandbox) {
         # 先解绑 Junction 再删除沙箱，确保不删外部文件

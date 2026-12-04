@@ -10,6 +10,7 @@ from typing import Any
 import psutil
 
 from common_config import ROOT_DIR
+import toolbox_core
 
 
 # 常见高占用研发缓存目录（支持整目录汇总扫描并提示可安全重建）
@@ -73,38 +74,8 @@ def move_to_recycle_bin(path: str | Path) -> tuple[bool, str]:
         return False, "当前仅支持 Windows 回收站清理接口"
 
     try:
-        import ctypes
-        from ctypes import wintypes
-
-        class SHFILEOPSTRUCTW(ctypes.Structure):
-            _fields_ = [
-                ("hwnd", wintypes.HWND),
-                ("wFunc", ctypes.c_uint),
-                ("pFrom", wintypes.LPCWSTR),
-                ("pTo", wintypes.LPCWSTR),
-                ("fFlags", ctypes.c_uint16),
-                ("fAnyOperationsAborted", wintypes.BOOL),
-                ("hNameMappings", ctypes.c_void_p),
-                ("lpszProgressTitle", wintypes.LPCWSTR),
-            ]
-
-        FO_DELETE = 3
-        FOF_SILENT = 0x0004
-        FOF_NOCONFIRMATION = 0x0010
-        FOF_ALLOWUNDO = 0x0040
-        FOF_NOERRORUI = 0x0400
-
-        op = SHFILEOPSTRUCTW()
-        op.hwnd = None
-        op.wFunc = FO_DELETE
-        # Windows Shell 要求以双 '\0' 结尾
-        op.pFrom = str(target.resolve()) + "\0\0"
-        op.pTo = None
-        op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI
-
-        rc = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-        if rc != 0 or op.fAnyOperationsAborted:
-            return False, f"移入回收站失败（系统返回码 {rc}）"
+        if not toolbox_core.send_to_recycle_bin(target):
+            return False, "移入回收站失败或被取消"
         return True, f"已安全移入回收站: {target.name}"
     except Exception as exc:
         return False, f"移入回收站异常: {exc}"

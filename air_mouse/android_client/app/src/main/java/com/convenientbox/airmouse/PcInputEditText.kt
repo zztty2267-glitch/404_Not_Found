@@ -20,7 +20,7 @@ class PcInputEditText @JvmOverloads constructor(
 ) : AppCompatEditText(context, attrs, defStyleAttr) {
 
     var realtimeMode: Boolean = true
-    var onCommitToPc: ((String) -> Unit)? = null
+    var onCommitToPc: ((String) -> Boolean)? = null
     var onBackspaceWhenEmpty: (() -> Unit)? = null
     var onEnterAction: (() -> Unit)? = null
 
@@ -34,8 +34,11 @@ class PcInputEditText @JvmOverloads constructor(
                 if (realtimeMode && str.isNotEmpty() && !isFlushing) {
                     isFlushing = true
                     try {
-                        super.commitText("", 1)
-                        onCommitToPc?.invoke(str)
+                        val sent = onCommitToPc?.invoke(str) ?: false
+                        if (sent) {
+                            super.commitText("", 1)
+                            return true
+                        }
                     } finally {
                         isFlushing = false
                     }
@@ -51,8 +54,10 @@ class PcInputEditText @JvmOverloads constructor(
                     if (remaining.isNotEmpty()) {
                         isFlushing = true
                         try {
-                            this@PcInputEditText.setText("")
-                            onCommitToPc?.invoke(remaining)
+                            val sent = onCommitToPc?.invoke(remaining) ?: false
+                            if (sent) {
+                                this@PcInputEditText.setText("")
+                            }
                         } finally {
                             isFlushing = false
                         }
@@ -70,22 +75,29 @@ class PcInputEditText @JvmOverloads constructor(
                 return super.deleteSurroundingText(beforeLength, afterLength)
             }
 
-            override fun sendKeyEvent(event: KeyEvent): Boolean {
-                if (event.action == KeyEvent.ACTION_DOWN) {
-                    when (event.keyCode) {
-                        KeyEvent.KEYCODE_DEL -> {
-                            val cur = this@PcInputEditText.text
-                            if (cur == null || cur.isEmpty()) {
-                                onBackspaceWhenEmpty?.invoke()
-                                return true
-                            }
-                        }
+            override fun deleteSurroundingTextInCodePoints(beforeLength: Int, afterLength: Int): Boolean {
+                val cur = this@PcInputEditText.text
+                if ((cur == null || cur.isEmpty()) && beforeLength > 0) {
+                    onBackspaceWhenEmpty?.invoke()
+                    return true
+                }
+                return super.deleteSurroundingTextInCodePoints(beforeLength, afterLength)
+            }
 
-                        KeyEvent.KEYCODE_ENTER -> {
-                            onEnterAction?.invoke()
-                            return true
+            override fun sendKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode == KeyEvent.KEYCODE_DEL) {
+                    val cur = this@PcInputEditText.text
+                    if (cur == null || cur.isEmpty()) {
+                        if (event.action == KeyEvent.ACTION_DOWN) {
+                            onBackspaceWhenEmpty?.invoke()
                         }
+                        return true
                     }
+                } else if (event.keyCode == KeyEvent.KEYCODE_ENTER) {
+                    if (event.action == KeyEvent.ACTION_DOWN) {
+                        onEnterAction?.invoke()
+                    }
+                    return true
                 }
                 return super.sendKeyEvent(event)
             }

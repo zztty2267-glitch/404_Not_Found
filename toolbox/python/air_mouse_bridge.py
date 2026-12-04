@@ -32,6 +32,7 @@ class ExternalAirMouseSpec:
     server_script: Path
     cli_script: Path
     runtime_file: Path
+    pid_file: Path
     available: bool
 
 
@@ -41,19 +42,12 @@ def normalize_mode(raw: str | None) -> str:
     return val if val in VALID_MODES else "dual"
 
 
-def _utf8_env() -> dict[str, str]:
-    env = dict(os.environ)
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
-    return env
-
-
 def resolve_module_spec(
     cfg: dict[str, Any],
     *,
     root_dir: Path = ROOT_DIR,
 ) -> ExternalAirMouseSpec:
-    """从工具盒配置解析外置飞鼠目录与标准入口脚本路径。"""
+    """从工具盒配置安全解析外置飞鼠目录与入口脚本路径（拒收 UNC 共享与符号链接脚本）。"""
     ext = cfg.get("external_modules", {}) if isinstance(cfg, dict) else {}
     am_cfg = ext.get("air_mouse", {}) if isinstance(ext, dict) else {}
     if not isinstance(am_cfg, dict):
@@ -64,11 +58,27 @@ def resolve_module_spec(
     mode = normalize_mode(am_cfg.get("mode", "dual"))
 
     expanded = expand_path(raw_dir)
+    is_unc = raw_dir.startswith("\\\\") or str(expanded).startswith("\\\\")
     module_dir = expanded if expanded.is_absolute() else (Path(root_dir) / expanded).resolve()
+    if str(module_dir).startswith("\\\\"):
+        is_unc = True
+
     server_script = module_dir / "server" / "air_mouse_server.py"
     cli_script = module_dir / "airmouse.ps1"
     runtime_file = module_dir / "logs" / "air_mouse_runtime.json"
-    available = enabled and module_dir.is_dir() and server_script.is_file()
+    pid_file = module_dir / "logs" / "air_mouse_pid.json"
+    has_symlink = (
+        module_dir.is_symlink()
+        or server_script.is_symlink()
+        or cli_script.is_symlink()
+    )
+    available = (
+        enabled
+        and not is_unc
+        and not has_symlink
+        and module_dir.is_dir()
+        and server_script.is_file()
+    )
 
     return ExternalAirMouseSpec(
         enabled=enabled,
@@ -77,6 +87,7 @@ def resolve_module_spec(
         server_script=server_script,
         cli_script=cli_script,
         runtime_file=runtime_file,
+        pid_file=pid_file,
         available=available,
     )
 
@@ -100,28 +111,44 @@ def probe_status(
         "btMessage": "",
         "securityNote": "",
     }
-    if not spec.available or not spec.runtime_file.is_file():
+    if not spec.available:
         return base
 
-    try:
-        meta = json.loads(spec.runtime_file.read_text(encoding="utf-8-sig"))
-        if not isinstance(meta, dict):
-            return base
-        pid = int(meta.get("pid", 0) or 0)
-        if not toolbox_core._is_pid_running(pid):
-            return base
-        base.update(
-            {
-                "running": True,
-                "pid": pid,
-                "transportMode": str(meta.get("transport_mode", spec.mode)),
-                "btAvailable": bool(meta.get("bt_available", False)),
-                "btMessage": str(meta.get("bt_message", "")),
-                "securityNote": str(meta.get("security_note", "")),
-            }
-        )
-    except (json.JSONDecodeError, OSError, ValueError, TypeError):
-        return base
+    if spec.runtime_file.is_file():
+        try:
+            meta = json.loads(spec.runtime_file.read_text(encoding="utf-8-sig"))
+            if isinstance(meta, dict):
+                pid = int(meta.get("pid", 0) or 0)
+                ct = meta.get("create_time")
+                expected_ct = int(ct) if ct is not None else None
+                if toolbox_core._is_pid_running(pid, expected_create_time=expected_ct):
+                    base.update(
+                        {
+                            "running": True,
+                            "pid": pid,
+                            "transportMode": str(meta.get("transport_mode", spec.mode)),
+                            "btAvailable": bool(meta.get("bt_available", False)),
+                            "btMessage": str(meta.get("bt_message", "")),
+                            "securityNote": str(meta.get("security_note", "")),
+                        }
+                    )
+                    return base
+        except (json.JSONDecodeError, OSError, ValueError, TypeError):
+            pass
+
+    # 若 runtime 元数据未就绪但 pid_file 记录的服务进程仍存活，仍须视为运行中以防重复拉起冲突
+    if spec.pid_file.is_file():
+        try:
+            pid_meta = json.loads(spec.pid_file.read_text(encoding="utf-8-sig"))
+            pid = int(pid_meta.get("pid", 0) or 0) if isinstance(pid_meta, dict) else 0
+            ct = pid_meta.get("create_time") if isinstance(pid_meta, dict) else None
+            expected_ct = int(ct) if ct is not None else None
+            if toolbox_core._is_pid_running(pid, expected_create_time=expected_ct):
+                base.update({"running": True, "pid": pid})
+                return base
+        except (json.JSONDecodeError, OSError, ValueError, TypeError):
+            pass
+
     return base
 
 
@@ -129,9 +156,10 @@ def start_external_service(
     cfg: dict[str, Any],
     *,
     mode: str | None = None,
+    replace: bool = True,
     root_dir: Path = ROOT_DIR,
 ) -> subprocess.Popen[Any]:
-    """以后台无黑框子进程形式启动外置空中飞鼠服务。"""
+    """以后台无黑框子进程形式启动外置空中飞鼠服务（默认支持优雅接管旧实例）。"""
     spec = resolve_module_spec(cfg, root_dir=root_dir)
     if not spec.enabled:
         raise RuntimeError("外置空中飞鼠插件已在配置中被禁用")
@@ -147,6 +175,8 @@ def start_external_service(
         "--mode",
         target_mode,
     ]
+    if replace:
+        cmd.append("--replace")
     return subprocess.Popen(
         cmd,
         cwd=str(spec.module_dir),
@@ -155,7 +185,7 @@ def start_external_service(
         text=True,
         encoding="utf-8",
         errors="replace",
-        env=_utf8_env(),
+        env=toolbox_core.utf8_subprocess_env(),
         creationflags=toolbox_core.CREATE_NO_WINDOW,
     )
 
@@ -178,7 +208,7 @@ def stop_external_service(
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=_utf8_env(),
+            env=toolbox_core.utf8_subprocess_env(),
             timeout=timeout,
             creationflags=toolbox_core.CREATE_NO_WINDOW,
         )
@@ -186,7 +216,7 @@ def stop_external_service(
             return False
         data = json.loads(proc.stdout.strip().splitlines()[-1])
         return bool(isinstance(data, dict) and data.get("stopped", False))
-    except (subprocess.SubprocessError, json.JSONDecodeError, OSError, ValueError):
+    except (subprocess.SubprocessError, json.JSONDecodeError, OSError, ValueError, TypeError):
         return False
 
 
@@ -220,7 +250,7 @@ def fetch_pairing_info(
             text=True,
             encoding="utf-8",
             errors="replace",
-            env=_utf8_env(),
+            env=toolbox_core.utf8_subprocess_env(),
             timeout=timeout,
             creationflags=toolbox_core.CREATE_NO_WINDOW,
         )
@@ -230,7 +260,13 @@ def fetch_pairing_info(
             return fallback
 
         raw = json.loads(raw_out.splitlines()[-1])
-        if not isinstance(raw, dict) or not raw.get("running", False):
+        if not isinstance(raw, dict):
+            return fallback
+        if not raw.get("running", False):
+            if raw.get("error"):
+                fallback["error"] = str(raw["error"])
+            if raw.get("bt_message"):
+                fallback["btMessage"] = str(raw["bt_message"])
             return fallback
 
         return {
@@ -263,6 +299,6 @@ def fetch_pairing_info(
             "setupQrDataUri": str(raw.get("setup_qr_data_uri", "")),
             "error": str(raw.get("qr_error", "")),
         }
-    except (subprocess.SubprocessError, json.JSONDecodeError, OSError, ValueError) as exc:
+    except (subprocess.SubprocessError, json.JSONDecodeError, OSError, ValueError, TypeError) as exc:
         fallback["error"] = str(exc)
         return fallback

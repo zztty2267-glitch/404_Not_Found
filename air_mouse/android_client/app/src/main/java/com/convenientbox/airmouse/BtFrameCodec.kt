@@ -5,7 +5,6 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.roundToInt
 
 /**
  * 与 PC 端 python/air_mouse_bt.py 逐字节对齐的蓝牙 RFCOMM 二进制分帧编解码器。
@@ -26,10 +25,8 @@ object BtFrameCodec {
     const val IMU_BODY_SIZE = ImuPacketCodec.BODY_SIZE
     const val MAX_PAYLOAD_BYTES = 65535
 
-    private fun finiteOrZero(v: Float): Float = if (v.isFinite()) v else 0f
-
     /**
-     * 打包 31 字节蓝牙 IMU 数据主体（与 UDP 帧签名之前的前 31 字节结构完全同构）。
+     * 打包 31 字节蓝牙 IMU 数据主体（直接复用 ImuPacketCodec.packImuBody 消除重复编码逻辑）。
      */
     fun packImuBody(
         seq: Long,
@@ -41,21 +38,7 @@ object BtFrameCodec {
         gravY: Float,
         gravZ: Float,
         dtSeconds: Double,
-    ): ByteArray {
-        val safeDt = if (dtSeconds.isFinite()) dtSeconds else 0.0083
-        val dt100us = (safeDt * 10000.0).roundToInt().coerceIn(1, 65535)
-        val buf = ByteBuffer.allocate(IMU_BODY_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-        buf.putInt((seq and 0xFFFFFFFFL).toInt())
-        buf.put((flags and 0xFF).toByte())
-        buf.putFloat(finiteOrZero(gx))
-        buf.putFloat(finiteOrZero(gy))
-        buf.putFloat(finiteOrZero(gz))
-        buf.putFloat(finiteOrZero(gravX))
-        buf.putFloat(finiteOrZero(gravY))
-        buf.putFloat(finiteOrZero(gravZ))
-        buf.putShort((dt100us and 0xFFFF).toShort())
-        return buf.array()
-    }
+    ): ByteArray = ImuPacketCodec.packImuBody(seq, flags, gx, gy, gz, gravX, gravY, gravZ, dtSeconds)
 
     /**
      * 将任意载荷封装为 3 字节小端帧头 + 载荷的完整字节数组。

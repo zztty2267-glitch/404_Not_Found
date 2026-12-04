@@ -23,6 +23,7 @@ $RootDir = $PSScriptRoot
 $ServerDir = Join-Path $RootDir "server"
 $ServerScript = Join-Path $ServerDir "air_mouse_server.py"
 $TestsDir = Join-Path $RootDir "tests"
+if ($null -eq $RestArgs) { $RestArgs = @() }
 
 function Show-AirMouseHelp {
     Write-Host @"
@@ -49,37 +50,60 @@ switch ($Command.ToLowerInvariant()) {
     "--help" { Show-AirMouseHelp }
 
     "run" {
-        & python $ServerScript --watch @RestArgs
+        [string[]]$runArgs = @($RestArgs)
+        & python $ServerScript --watch @runArgs
         exit $LASTEXITCODE
     }
 
     "start" {
-        $pyCheck = @"
-import sys
-sys.path.insert(0, r'$ServerDir')
-import air_mouse_config
-active, pid = air_mouse_config.read_service_status()
-print(('ALREADY:' + str(pid)) if active else 'IDLE')
-"@
-        $res = ((& python -c $pyCheck) | Out-String).Trim()
-        if ($res.StartsWith("ALREADY:")) {
-            Write-Host "[提示] AirMouse 服务已在运行中 (PID $($res.Substring(8)))。" -ForegroundColor Yellow
-        } else {
-            $argList = @("`"$ServerScript`"", "--watch")
-            if ($RestArgs.Count -gt 0) {
-                $argList += $RestArgs
+        [string[]]$extraArgs = @($RestArgs)
+        $hasReplace = $extraArgs -contains "--replace"
+        $stJson = ((& python $ServerScript --status) | Out-String).Trim()
+        $alreadyRunning = $false
+        $oldPid = ""
+        try {
+            $stObj = $stJson | ConvertFrom-Json
+            if ($null -ne $stObj -and $stObj.running) {
+                $alreadyRunning = $true
+                if ($null -ne $stObj.runtime -and $stObj.runtime.pid) {
+                    $oldPid = [string]$stObj.runtime.pid
+                }
             }
-            $pyw = Get-Command pythonw.exe -ErrorAction SilentlyContinue
-            if ($pyw) {
-                $proc = Start-Process -FilePath $pyw.Source -ArgumentList $argList -WorkingDirectory $RootDir -PassThru
+        } catch {
+            $alreadyRunning = ($stJson -match '"running":\s*true')
+        }
+
+        if ($alreadyRunning -and -not $hasReplace) {
+            $pidLabel = if ($oldPid) { " (PID $oldPid)" } else { "" }
+            Write-Host "[提示] AirMouse 服务已在运行中$pidLabel。" -ForegroundColor Yellow
+        } else {
+            $rawArgs = @($ServerScript, "--watch")
+            if ($extraArgs.Count -gt 0) {
+                $rawArgs += $extraArgs
+            }
+            $escapedArgStr = ($rawArgs | ForEach-Object {
+                $s = [string]$_
+                '"' + ($s -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+            }) -join " "
+
+            $pyExe = ((& python -c "import sys; print(sys.executable)") | Out-String).Trim()
+            $pywPath = if ($pyExe) { Join-Path (Split-Path -Parent $pyExe) "pythonw.exe" } else { "" }
+            if ($pywPath -and (Test-Path -LiteralPath $pywPath)) {
+                $proc = Start-Process -FilePath $pywPath -ArgumentList $escapedArgStr -WorkingDirectory $RootDir -WindowStyle Normal -PassThru
+            } elseif ($pyExe -and (Test-Path -LiteralPath $pyExe)) {
+                $proc = Start-Process -FilePath $pyExe -ArgumentList $escapedArgStr -WorkingDirectory $RootDir -WindowStyle Hidden -PassThru
             } else {
-                $proc = Start-Process -FilePath "python.exe" -ArgumentList $argList -WorkingDirectory $RootDir -WindowStyle Hidden -PassThru
+                $proc = Start-Process -FilePath "python.exe" -ArgumentList $escapedArgStr -WorkingDirectory $RootDir -WindowStyle Hidden -PassThru
             }
             Write-Host "[完成] 已在后台启动 AirMouse 服务 (PID $($proc.Id))，等待就绪..." -ForegroundColor Green
             for ($i = 0; $i -lt 15; $i++) {
                 Start-Sleep -Milliseconds 300
-                $stRaw = (& python $ServerScript --status) | Out-String
-                if ($stRaw -match '"running":\s*true') { break }
+                if ($proc.HasExited) {
+                    Write-Host "[错误] AirMouse 后台服务启动失败并提前退出（退出码 $($proc.ExitCode)），请检查日志 logs\\air_mouse_error.log。" -ForegroundColor Red
+                    exit 1
+                }
+                $probeRaw = (& python $ServerScript --status) | Out-String
+                if ($probeRaw -match '"running":\s*true') { break }
             }
         }
         & python $ServerScript --qr
@@ -87,15 +111,15 @@ print(('ALREADY:' + str(pid)) if active else 'IDLE')
     }
 
     "stop" {
-        $pyStop = @"
-import sys
-sys.path.insert(0, r'$ServerDir')
-import air_mouse_config
-ok = air_mouse_config.stop_service_by_pid()
-print('STOPPED' if ok else 'NOT_RUNNING')
-"@
-        $res = ((& python -c $pyStop) | Out-String).Trim()
-        if ($res -eq "STOPPED") {
+        $stopJson = ((& python $ServerScript --stop) | Out-String).Trim()
+        $stopped = $false
+        try {
+            $stopObj = $stopJson | ConvertFrom-Json
+            $stopped = [bool]($null -ne $stopObj -and $stopObj.stopped)
+        } catch {
+            $stopped = ($stopJson -match '"stopped":\s*true')
+        }
+        if ($stopped) {
             Write-Host "[完成] 已停止 AirMouse 后台服务。" -ForegroundColor Green
         } else {
             Write-Host "[提示] AirMouse 服务当前未运行。" -ForegroundColor Yellow

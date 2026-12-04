@@ -967,3 +967,190 @@ def test_cli_pairing_json_and_stop_contracts(monkeypatch: Any, capsys: Any) -> N
     assert air_mouse_server.main(["--stop"]) == 0
     out_stop = json.loads(capsys.readouterr().out.strip())
     assert out_stop == {"stopped": True}
+
+
+def test_port_conflict_preserves_live_owner_runtime_file(tmp_path: Path) -> None:
+    """撞端口失败回滚时，绝不能误删仍在健康运行的另一个飞鼠实例的 runtime 与 pid 文件。"""
+    import subprocess
+
+    owner_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"])
+    occupier = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    occupier.bind(("127.0.0.1", 0))
+    occupier.listen(1)
+    busy_port = occupier.getsockname()[1]
+
+    rt_file = tmp_path / "air_mouse_runtime.json"
+    pid_file = tmp_path / "air_mouse_pid.json"
+    rt_file.write_text(json.dumps({"pid": owner_proc.pid, "transport_mode": "dual"}), encoding="utf-8")
+    pid_file.write_text(json.dumps({"pid": owner_proc.pid}), encoding="utf-8")
+
+    async def _run_conflict() -> None:
+        srv = air_mouse_server.AirMouseService(
+            host="127.0.0.1",
+            http_port=busy_port,
+            https_port=0,
+            udp_port=0,
+            enable_tls=False,
+            transport_mode="wifi",
+            enable_bluetooth=False,
+            cert_dir=tmp_path / "certs",
+            runtime_file=rt_file,
+            pid_file=pid_file,
+            injector=win_input.WinInputInjector(send_fn=lambda items: len(items)),
+            lan_ips=("127.0.0.1", ["127.0.0.1"]),
+        )
+        with pytest.raises(OSError):
+            await srv.start()
+
+    try:
+        asyncio.run(_run_conflict())
+        assert rt_file.is_file(), "端口冲突不得误删其他存活实例的 air_mouse_runtime.json"
+        assert pid_file.is_file(), "端口冲突不得误删其他存活实例的 air_mouse_pid.json"
+        assert json.loads(rt_file.read_text(encoding="utf-8"))["pid"] == owner_proc.pid
+        assert json.loads(pid_file.read_text(encoding="utf-8"))["pid"] == owner_proc.pid
+        assert "--replace" in (air_mouse_server._THIS_DIR / "air_mouse_server.py").read_text(encoding="utf-8")
+    finally:
+        occupier.close()
+        if owner_proc.poll() is None:
+            owner_proc.kill()
+            owner_proc.wait(timeout=3)
+
+
+def test_security_audit_hardening_regression(tmp_path: Path) -> None:
+    """回归覆盖全仓审计 P0/P1 安全与操作逻辑修复：UDP窗口/来源校验、蓝牙Token握手、TLS防降级与畸形JSON拒收。"""
+    key = b"audit-replay-key-32bytes-padding"
+    rw = air_mouse_engine.ReplayWindow()
+    p1 = air_mouse_engine.pack_imu_packet(1, air_mouse_engine.FLAG_CLUTCH_ACTIVE, 0.0, 0.0, -0.5, 0.0, 0.0, 9.8, 0.01, key)
+    p3 = air_mouse_engine.pack_imu_packet(3, air_mouse_engine.FLAG_CLUTCH_ACTIVE, 0.0, 0.0, -0.5, 0.0, 0.0, 9.8, 0.01, key)
+    p2 = air_mouse_engine.pack_imu_packet(2, air_mouse_engine.FLAG_CLUTCH_ACTIVE, 0.0, 0.0, -0.5, 0.0, 0.0, 9.8, 0.01, key)
+    assert air_mouse_engine.unpack_and_verify_imu_packet(p1, key, replay_window=rw) is not None
+    assert air_mouse_engine.unpack_and_verify_imu_packet(p3, key, replay_window=rw) is not None
+    assert air_mouse_engine.unpack_and_verify_imu_packet(p2, key, replay_window=rw) is not None
+    assert air_mouse_engine.unpack_and_verify_imu_packet(p2, key, replay_window=rw) is None
+
+    # uint32 回绕测试
+    rw_wrap = air_mouse_engine.ReplayWindow()
+    p_max = air_mouse_engine.pack_imu_packet(0xFFFFFFFF, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.8, 0.01, key)
+    p_zero = air_mouse_engine.pack_imu_packet(0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 9.8, 0.01, key)
+    assert air_mouse_engine.unpack_and_verify_imu_packet(p_max, key, replay_window=rw_wrap) is not None
+    assert air_mouse_engine.unpack_and_verify_imu_packet(p_zero, key, replay_window=rw_wrap) is not None
+
+    # 蓝牙 HEARTBEAT 非零载荷必须被 Decoder 拒收
+    dec = air_mouse_bt.BluetoothFrameDecoder()
+    with pytest.raises(ValueError):
+        dec.feed(bytes([air_mouse_bt.FRAME_PING, 1, 0, 0x41]))
+
+    # accel_power 负值钳位防止 ZeroDivisionError，text:null 与 NaN touch_move 不崩不暴冲
+    cfg = air_mouse_server.build_config_from_dict({"accel_power": -5.0, "free_mode": "false"})
+    assert cfg.accel_power == 0.1
+    assert cfg.free_mode is False
+
+    moves: list[tuple[int, int]] = []
+    texts: list[str] = []
+
+    class _AuditInj(win_input.WinInputInjector):
+        def __init__(self) -> None:
+            super().__init__(send_fn=lambda items: len(items))
+
+        def move_relative(self, dx: int, dy: int) -> None:
+            moves.append((dx, dy))
+
+        def send_text(self, text: str) -> None:
+            texts.append(text)
+
+    srv = air_mouse_server.AirMouseService(
+        host="127.0.0.1",
+        transport_mode="wifi",
+        enable_tls=True,
+        allow_insecure_ws=False,
+        enable_bluetooth=False,
+        cert_dir=tmp_path / "certs",
+        runtime_file=tmp_path / "rt.json",
+        pid_file=tmp_path / "pid.json",
+        injector=_AuditInj(),
+        lan_ips=("127.0.0.1", ["127.0.0.1"]),
+    )
+    srv.dispatch_control_payload({"type": "touch_move", "dx": float("nan"), "dy": 5.0})
+    srv.dispatch_control_payload({"type": "text", "text": None})
+    assert moves == []
+    assert texts == []
+    assert srv.is_udp_peer_authorized("192.168.1.99") is False
+
+    # 缺失 cryptography 时，enable_tls=True + allow_insecure_ws=False 禁止降级启动
+    orig_ensure = air_mouse_server.ensure_local_certs
+    try:
+        air_mouse_server.ensure_local_certs = lambda *_a, **_kw: None  # type: ignore[assignment]
+        with pytest.raises(RuntimeError):
+            asyncio.run(srv.start())
+    finally:
+        air_mouse_server.ensure_local_certs = orig_ensure  # type: ignore[assignment]
+
+    # 蓝牙服务端强制应用层 Token 鉴权（错 Token 收 auth_error，正确 Token 放行）
+    class _FakeBtSock:
+        def __init__(self, incoming: list[bytes]) -> None:
+            self._incoming = list(incoming)
+            self.sent = bytearray()
+            self.closed = False
+
+        def settimeout(self, _t: float) -> None:
+            pass
+
+        def recv(self, _n: int) -> bytes:
+            if self._incoming:
+                return self._incoming.pop(0)
+            return b""
+
+        def sendall(self, data: bytes) -> None:
+            self.sent.extend(data)
+
+        def close(self) -> None:
+            self.closed = True
+
+    bt_cmds: list[dict[str, Any]] = []
+    bt_srv = air_mouse_bt.BluetoothRfcommServer(
+        auth_token="bt-secret-42",
+        require_auth=True,
+        on_imu_body=lambda _b: None,
+        on_json_message=lambda p: bt_cmds.append(p) or None,
+        on_client_connected=lambda: {"type": "config", "data": {}},
+        on_client_disconnected=lambda: None,
+    )
+    bad_sock = _FakeBtSock([
+        air_mouse_bt.encode_bt_json({"type": "text", "text": "未认证偷袭"}),
+        air_mouse_bt.encode_bt_json({"type": "auth", "token": "wrong"}),
+    ])
+    bt_srv._handle_client_session(bad_sock)  # type: ignore[arg-type]
+    assert bt_cmds == []
+    assert b"auth_error" in bytes(bad_sock.sent)
+
+    good_sock = _FakeBtSock([
+        air_mouse_bt.encode_bt_json({"type": "auth", "token": "bt-secret-42"}),
+        air_mouse_bt.encode_bt_json({"type": "text", "text": "合法放行"}),
+    ])
+    bt_srv._handle_client_session(good_sock)  # type: ignore[arg-type]
+    assert any(c.get("text") == "合法放行" for c in bt_cmds)
+
+    # 多客户端并发时，单端断开必须精确释放其持有的左键而不影响其他在线客户端
+    multi_events: list[tuple[str, Any]] = []
+
+    class _MultiSpyInj(win_input.WinInputInjector):
+        def __init__(self) -> None:
+            super().__init__(send_fn=lambda items: len(items))
+
+        def mouse_button(self, button: str, action: str) -> None:
+            multi_events.append((button, action))
+
+    m_srv = air_mouse_server.AirMouseService(
+        host="127.0.0.1",
+        enable_tls=False,
+        enable_bluetooth=False,
+        cert_dir=tmp_path / "m_certs",
+        runtime_file=tmp_path / "m_rt.json",
+        pid_file=tmp_path / "m_pid.json",
+        injector=_MultiSpyInj(),
+        lan_ips=("127.0.0.1", ["127.0.0.1"]),
+    )
+    m_srv._active_ws.add(object())  # type: ignore[arg-type]
+    m_srv.dispatch_control_payload({"type": "mouse_button", "button": "left", "action": "down"}, client_id="ws:1")
+    m_srv._release_client_buttons("ws:1")
+    assert ("left", "up") in multi_events

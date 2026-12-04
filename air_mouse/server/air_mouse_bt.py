@@ -11,16 +11,17 @@ from __future__ import annotations
 
 import ctypes
 from ctypes import wintypes
+import hmac
 import json
-import math
 import os
 import socket
 import struct
 import threading
+import time
 from typing import Any, Callable
 import uuid
 
-from air_mouse_engine import IMU_BODY_STRUCT, _clamp
+from air_mouse_engine import IMU_BODY_STRUCT, unpack_imu_body
 
 # ConvenientBox AirMouse 自定义蓝牙 SPP 服务 UUID（与 Android 端 BtFrameCodec 严格一致）
 AIR_MOUSE_BT_UUID = "9a8c2f40-6d3b-4c71-b812-3f6a7c8d9e01"
@@ -43,7 +44,8 @@ BTHPROTO_RFCOMM = getattr(socket, "BTPROTO_RFCOMM", 3)
 NS_BTH = 16
 RNRSERVICE_REGISTER = 0
 RNRSERVICE_DELETE = 2
-LUP_CONTAINERS = 0
+SO_BTH_AUTHENTICATE_WIN32 = -0x7FFFFFFF  # 0x80000001 (Win32 signed c_int)
+SO_BTH_ENCRYPT_WIN32 = getattr(socket, "SO_BTH_ENCRYPT", 0x2)
 
 
 # ---------------------------------------------------------------------------
@@ -69,19 +71,8 @@ def encode_bt_json(obj: dict[str, Any]) -> bytes:
 def unpack_bt_imu_body(
     body: bytes,
 ) -> tuple[int, int, float, float, float, float, float, float, float] | None:
-    """
-    解包 31 字节蓝牙 IMU 主体帧（与 UDP HMAC 前 31 字节结构完全同构）。
-
-    返回 (seq, flags, gx, gy, gz, grav_x, grav_y, grav_z, dt_seconds)；
-    若长度不符或包含 NaN/Inf 返回 None。
-    """
-    if len(body) != IMU_BODY_STRUCT.size:
-        return None
-    seq, flags, gx, gy, gz, grav_x, grav_y, grav_z, dt_100us = IMU_BODY_STRUCT.unpack(body)
-    if not all(math.isfinite(v) for v in (gx, gy, gz, grav_x, grav_y, grav_z)):
-        return None
-    dt_seconds = _clamp(dt_100us / 10000.0, 0.0005, 0.25)
-    return (seq, flags, gx, gy, gz, grav_x, grav_y, grav_z, dt_seconds)
+    """解包 31 字节蓝牙 IMU 主体帧（委托公共 unpack_imu_body）。"""
+    return unpack_imu_body(body, min_dt=0.0005, max_dt=0.25)
 
 
 class BluetoothFrameDecoder:
@@ -111,6 +102,9 @@ class BluetoothFrameDecoder:
             if frame_type == FRAME_IMU and payload_len != IMU_BODY_STRUCT.size:
                 self._buf.clear()
                 raise ValueError(f"IMU 蓝牙帧长度无效: {payload_len}")
+            if frame_type in (FRAME_PING, FRAME_PONG) and payload_len != 0:
+                self._buf.clear()
+                raise ValueError(f"心跳帧禁止携带非零载荷: {payload_len}")
 
             total_len = hdr_size + payload_len
             if len(self._buf) < total_len:
@@ -121,9 +115,6 @@ class BluetoothFrameDecoder:
             frames.append((frame_type, payload))
 
         return frames
-
-    def clear(self) -> None:
-        self._buf.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -246,6 +237,11 @@ def get_local_bluetooth_radio_info() -> dict[str, str] | None:
         ctypes.POINTER(wintypes.HANDLE),
     ]
     bth.BluetoothFindFirstRadio.restype = wintypes.HANDLE
+    bth.BluetoothFindNextRadio.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    bth.BluetoothFindNextRadio.restype = wintypes.BOOL
     bth.BluetoothGetRadioInfo.argtypes = [
         wintypes.HANDLE,
         ctypes.POINTER(BLUETOOTH_RADIO_INFO),
@@ -263,13 +259,21 @@ def get_local_bluetooth_radio_info() -> dict[str, str] | None:
         return None
 
     try:
-        info = BLUETOOTH_RADIO_INFO()
-        info.dwSize = ctypes.sizeof(BLUETOOTH_RADIO_INFO)
-        if bth.BluetoothGetRadioInfo(h_radio, ctypes.byref(info)) != 0:
-            return None
-        mac = format_bt_mac(info.address)
-        name = str(info.szName or "").strip() or socket.gethostname()
-        return {"name": name, "mac": mac}
+        while True:
+            try:
+                info = BLUETOOTH_RADIO_INFO()
+                info.dwSize = ctypes.sizeof(BLUETOOTH_RADIO_INFO)
+                if h_radio.value and bth.BluetoothGetRadioInfo(h_radio, ctypes.byref(info)) == 0:
+                    mac = format_bt_mac(info.address)
+                    name = str(info.szName or "").strip() or socket.gethostname()
+                    return {"name": name, "mac": mac}
+            finally:
+                if h_radio.value:
+                    k32.CloseHandle(h_radio)
+                    h_radio = wintypes.HANDLE()
+
+            if not bth.BluetoothFindNextRadio(h_find, ctypes.byref(h_radio)):
+                return None
     finally:
         if h_radio.value:
             k32.CloseHandle(h_radio)
@@ -384,12 +388,20 @@ class BluetoothRfcommServer:
         self,
         *,
         service_uuid: str = AIR_MOUSE_BT_UUID,
+        auth_token: str = "",
+        require_auth: bool = False,
+        auth_timeout_s: float = 3.0,
+        idle_timeout_s: float = 25.0,
         on_imu_body: Callable[[bytes], None],
         on_json_message: Callable[[dict[str, Any]], dict[str, Any] | None],
         on_client_connected: Callable[[], dict[str, Any] | None],
         on_client_disconnected: Callable[[], None],
     ) -> None:
         self.service_uuid = service_uuid
+        self._auth_token = str(auth_token or "").strip()
+        self._require_auth = bool(require_auth and self._auth_token)
+        self._auth_timeout_s = max(0.5, float(auth_timeout_s))
+        self._idle_timeout_s = max(2.0, float(idle_timeout_s))
         self._on_imu_body = on_imu_body
         self._on_json_message = on_json_message
         self._on_client_connected = on_client_connected
@@ -401,6 +413,8 @@ class BluetoothRfcommServer:
         self.local_name: str = ""
         self.channel: int = 0
         self.sdp_registered: bool = False
+        self.link_encrypted: bool = False
+        self.link_authenticated: bool = False
 
         self._stop_event = threading.Event()
         self._server_sock: socket.socket | None = None
@@ -439,16 +453,9 @@ class BluetoothRfcommServer:
         sock: socket.socket | None = None
         try:
             sock = socket.socket(AF_BTH, socket.SOCK_STREAM, BTHPROTO_RFCOMM)
-            so_encrypt = getattr(socket, "SO_BTH_ENCRYPT", None)
             sol_rfcomm = getattr(socket, "SOL_RFCOMM", BTHPROTO_RFCOMM)
-            if so_encrypt is not None:
-                try:
-                    sock.setsockopt(sol_rfcomm, so_encrypt, 1)
-                except OSError:
-                    try:
-                        sock.setsockopt(socket.SOL_SOCKET, so_encrypt, 1)
-                    except OSError:
-                        pass
+            self.link_authenticated = self._try_set_bt_sockopt(sock, sol_rfcomm, SO_BTH_AUTHENTICATE_WIN32)
+            self.link_encrypted = self._try_set_bt_sockopt(sock, sol_rfcomm, SO_BTH_ENCRYPT_WIN32)
 
             bind_host = self.local_mac or getattr(socket, "BDADDR_ANY", "00:00:00:00:00:00")
             bound = False
@@ -524,9 +531,25 @@ class BluetoothRfcommServer:
         self._accept_thread = None
         self.status = "stopped"
 
+    @staticmethod
+    def _try_set_bt_sockopt(sock: socket.socket, sol_rfcomm: int, option: int | None) -> bool:
+        if option is None:
+            return False
+        for level in (sol_rfcomm, socket.SOL_SOCKET):
+            try:
+                sock.setsockopt(level, option, 1)
+                return True
+            except OSError:
+                continue
+        return False
+
     def send_json(self, obj: dict[str, Any]) -> bool:
         """线程安全地向当前已连接的蓝牙手机客户端推送 JSON 帧。"""
-        return self._send_raw(encode_bt_json(obj))
+        try:
+            raw = encode_bt_json(obj)
+        except ValueError:
+            return False
+        return self._send_raw(raw)
 
     def _send_raw(self, raw: bytes) -> bool:
         with self._send_lock:
@@ -556,7 +579,7 @@ class BluetoothRfcommServer:
                 break
             try:
                 client_sock, _peer = srv.accept()
-            except TimeoutError:
+            except (TimeoutError, socket.timeout):
                 continue
             except OSError:
                 break
@@ -570,49 +593,101 @@ class BluetoothRfcommServer:
         with self._send_lock:
             self._client_sock = client_sock
         decoder = BluetoothFrameDecoder()
+        authed = not self._require_auth
+        connected_at = time.monotonic()
+        last_rx = connected_at
+        config_pushed = False
+
         try:
-            init_cfg = self._on_client_connected()
-            if init_cfg is not None:
-                self.send_json(init_cfg)
+            if authed:
+                init_cfg = self._on_client_connected()
+                config_pushed = True
+                if init_cfg is not None:
+                    self.send_json(init_cfg)
 
             while not self._stop_event.is_set():
                 try:
                     data = client_sock.recv(4096)
-                except TimeoutError:
+                except (TimeoutError, socket.timeout):
+                    now = time.monotonic()
+                    if not authed and (now - connected_at) > self._auth_timeout_s:
+                        break
+                    if (now - last_rx) > self._idle_timeout_s:
+                        break
                     continue
                 except OSError:
                     break
                 if not data:
                     break
+                last_rx = time.monotonic()
 
                 try:
                     frames = decoder.feed(data)
                 except ValueError:
                     break
 
+                should_close = False
                 for frame_type, payload in frames:
+                    if frame_type == FRAME_PING:
+                        self._send_raw(encode_bt_frame(FRAME_PONG))
+                        continue
+                    if frame_type == FRAME_PONG:
+                        continue
+
+                    if frame_type == FRAME_JSON:
+                        try:
+                            obj = json.loads(payload.decode("utf-8"))
+                        except Exception:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+
+                        msg_type = str(obj.get("type", "")).strip()
+                        if not authed:
+                            if msg_type == "auth":
+                                tok = str(obj.get("token", "") or "").strip()
+                                if tok and hmac.compare_digest(tok, self._auth_token):
+                                    authed = True
+                                    init_cfg = self._on_client_connected()
+                                    config_pushed = True
+                                    if init_cfg is not None:
+                                        self.send_json(init_cfg)
+                                else:
+                                    self.send_json(
+                                        {
+                                            "type": "auth_error",
+                                            "reason": "蓝牙配对令牌校验失败，请重新扫码配对",
+                                        }
+                                    )
+                                    should_close = True
+                                    break
+                            continue
+
+                        try:
+                            reply = self._on_json_message(obj)
+                            if reply is not None:
+                                self.send_json(reply)
+                        except Exception:
+                            pass
+                        continue
+
                     if frame_type == FRAME_IMU:
+                        if not authed:
+                            continue
                         try:
                             self._on_imu_body(payload)
                         except Exception:
                             pass
-                    elif frame_type == FRAME_JSON:
-                        try:
-                            obj = json.loads(payload.decode("utf-8"))
-                            if isinstance(obj, dict):
-                                reply = self._on_json_message(obj)
-                                if reply is not None:
-                                    self.send_json(reply)
-                        except Exception:
-                            pass
-                    elif frame_type == FRAME_PING:
-                        self._send_raw(encode_bt_frame(FRAME_PONG))
+
+                if should_close:
+                    break
         finally:
             self._close_client_socket()
-            try:
-                self._on_client_disconnected()
-            except Exception:
-                pass
+            if config_pushed:
+                try:
+                    self._on_client_disconnected()
+                except Exception:
+                    pass
 
     def snapshot(self) -> dict[str, Any]:
         return {
@@ -624,4 +699,6 @@ class BluetoothRfcommServer:
             "bt_channel": self.channel,
             "bt_uuid": self.service_uuid,
             "bt_sdp": self.sdp_registered,
+            "bt_encrypted": self.link_encrypted,
+            "bt_authenticated": self.link_authenticated,
         }

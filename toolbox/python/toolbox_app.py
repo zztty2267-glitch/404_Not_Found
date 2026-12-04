@@ -28,6 +28,7 @@ import dev_toolkit
 import image_studio
 import quick_capture
 import screen_tools
+import steam_direct
 import sync_ahk_config
 import system_inspector
 import toolbox_core
@@ -91,6 +92,8 @@ class ToolboxBackend(QObject):
     studioResultReady = Signal(str)
     sysMetricsUpdated = Signal(str)
     diskScanReady = Signal(str)
+    airMousePairingReady = Signal(str)
+    steamDirectChanged = Signal(str)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -108,7 +111,12 @@ class ToolboxBackend(QObject):
         self._running_tasks: dict[str, str] = {}
         self._active_procs: dict[str, subprocess.Popen[Any]] = {}
         self._external_am_proc: subprocess.Popen[Any] | None = None
+        self._am_lock = threading.Lock()
         self._task_lock = threading.Lock()
+        self._watcher_lock = threading.Lock()
+        self._logs_lock = threading.Lock()
+        self._metrics_collecting = False
+        self._last_disk_scan: tuple[str, int] = (str(Path.home() / "Downloads"), 10)
         self._pending_confirms: dict[str, tuple[threading.Event, dict[str, bool]]] = {}
         self._logs: list[dict[str, str]] = []
         self.js_console_errors: list[str] = []
@@ -219,13 +227,15 @@ class ToolboxBackend(QObject):
         hotstrings = [
             {"trigger": k, "preview": str(v).replace("\n", " "), "value": str(v)}
             for k, v in hotstrings_cfg.items()
+            if str(k).strip() and v is not None and str(v) != ""
         ]
         return {"panel": panel, "global": global_keys, "hotstrings": hotstrings}
 
     def _resolve_watcher_summary(self) -> dict[str, Any]:
         """合并本地守护子进程与外部同款守护进程 PID。"""
-        clip_proc = self.watchers.get("clipboard")
-        ss_proc = self.watchers.get("screenshot")
+        with self._watcher_lock:
+            clip_proc = self.watchers.get("clipboard")
+            ss_proc = self.watchers.get("screenshot")
         clip_local = clip_proc.pid if clip_proc is not None and clip_proc.poll() is None else None
         ss_local = ss_proc.pid if ss_proc is not None and ss_proc.poll() is None else None
         clip_pid = clip_local or self._external_watchers.get("clipboard")
@@ -241,15 +251,13 @@ class ToolboxBackend(QObject):
         """构建完整前后端同步状态快照。"""
         note_path = quick_capture.resolve_note_file(self.cfg)
         st_dict: dict[str, Any] = asdict(self.status) if self.status is not None else {}
-        ss_dir = str(st_dict.get("screenshots_dir") or self.cfg.get("screenshots", {}).get("watch_dir", ""))
+        ss_dir = str(st_dict.get("screenshots_dir") or self.cfg.get("screenshots", {}).get("target_dir", ""))
         am_state = air_mouse_bridge.probe_status(self.cfg)
-        if (
-            not am_state.get("running")
-            and self._external_am_proc is not None
-            and self._external_am_proc.poll() is None
-        ):
+        with self._am_lock:
+            am_proc = self._external_am_proc
+        if not am_state.get("running") and am_proc is not None and am_proc.poll() is None:
             am_state["running"] = True
-            am_state["pid"] = self._external_am_proc.pid
+            am_state["pid"] = am_proc.pid
 
         payload: dict[str, Any] = {
             "status": st_dict,
@@ -260,6 +268,8 @@ class ToolboxBackend(QObject):
             "noteMode": str(self.cfg.get("quick_capture", {}).get("mode", "inbox")),
             "watchSubtitle": self._format_screenshot_subtitle(),
             "downloadsDesc": self._format_downloads_desc(),
+            "downloadsConfig": toolbox_core.resolve_download_dirs(self.cfg),
+            "steamDirect": steam_direct.read_cached_state(),
             "ssDirShort": truncate_path_middle(ss_dir, 34) if ss_dir else "未设置",
             "logsDirShort": truncate_path_middle(str(toolbox_core.LOGS_DIR), 24),
             "logsDirFull": str(toolbox_core.LOGS_DIR),
@@ -271,7 +281,8 @@ class ToolboxBackend(QObject):
             "defaultScanDir": str(Path.home() / "Downloads"),
         }
         if include_logs:
-            payload["logs"] = list(self._logs)
+            with self._logs_lock:
+                payload["logs"] = list(self._logs)
         return payload
 
     def _emit_state(self) -> None:
@@ -308,23 +319,27 @@ class ToolboxBackend(QObject):
         """线程安全地记录并推送一条日志到前端输出抽屉。"""
         ts = datetime.now().strftime("%H:%M:%S")
         entry = {"level": level.upper(), "text": f"[{ts}] {text}"}
-        self._logs.append(entry)
-        if len(self._logs) > 300:
-            self._logs = self._logs[-300:]
+        with self._logs_lock:
+            self._logs.append(entry)
+            if len(self._logs) > 300:
+                self._logs = self._logs[-300:]
         if not self._destroyed:
             self.logAppended.emit(json.dumps(entry, ensure_ascii=False))
 
     def apply_status(self, st: toolbox_core.EnvironmentStatus) -> None:
         """应用采集到的环境快照（同时保留外部守护 PID 融合并刷新前端）。"""
         self.status = st
+        with self._watcher_lock:
+            clip_proc = self.watchers.get("clipboard")
+            ss_proc = self.watchers.get("screenshot")
         self._external_watchers["clipboard"] = (
             st.clipboard_watcher_pid
-            if (self.watchers.get("clipboard") is None or self.watchers["clipboard"].poll() is not None)
+            if (clip_proc is None or clip_proc.poll() is not None)
             else None
         )
         self._external_watchers["screenshot"] = (
             st.screenshot_watcher_pid
-            if (self.watchers.get("screenshot") is None or self.watchers["screenshot"].poll() is not None)
+            if (ss_proc is None or ss_proc.poll() is not None)
             else None
         )
         self._emit_state()
@@ -405,6 +420,8 @@ class ToolboxBackend(QObject):
 
     def _check_focus_heartbeat(self) -> None:
         """每 5 秒核查防休眠进程真实存活，防止外部结束后显示假状态。"""
+        if self._destroyed:
+            return
         if self.status and self.status.focus_active and self.status.focus_pid:
             if not toolbox_core._is_pid_running(self.status.focus_pid):
                 self.refreshStatus()
@@ -431,15 +448,19 @@ class ToolboxBackend(QObject):
             self._emit_clip_history()
 
     def _poll_system_metrics(self) -> None:
-        """按需异步采集系统资源指标并推送到情景与体检视图。"""
-        if self._destroyed or self._active_tab != "workspace":
+        """按需异步采集系统资源指标并推送到情景与体检视图（带并发防重入）。"""
+        if self._destroyed or self._active_tab != "workspace" or self._metrics_collecting:
             return
+        self._metrics_collecting = True
 
         def _collect() -> None:
-            metrics, next_net = system_inspector.collect_system_metrics(self._prev_net_counters)
-            self._prev_net_counters = next_net
-            if not self._destroyed:
-                self.sysMetricsUpdated.emit(json.dumps(metrics, ensure_ascii=False))
+            try:
+                metrics, next_net = system_inspector.collect_system_metrics(self._prev_net_counters)
+                self._prev_net_counters = next_net
+                if not self._destroyed:
+                    self.sysMetricsUpdated.emit(json.dumps(metrics, ensure_ascii=False))
+            finally:
+                self._metrics_collecting = False
 
         threading.Thread(target=_collect, daemon=True).start()
 
@@ -565,7 +586,7 @@ class ToolboxBackend(QObject):
         ss_dir = (
             self.status.screenshots_dir
             if self.status is not None
-            else str(self.cfg.get("screenshots", {}).get("watch_dir", ""))
+            else str(self.cfg.get("screenshots", {}).get("target_dir", ""))
         )
         if not ss_dir:
             return
@@ -585,25 +606,47 @@ class ToolboxBackend(QObject):
             os.startfile(path)  # type: ignore[attr-defined]
 
     def _stream_watcher_output(self, key: str, proc: subprocess.Popen[Any]) -> None:
-        if proc.stdout is not None:
-            for line in proc.stdout:
-                cleaned = line.rstrip()
-                if cleaned:
-                    self.append_log(cleaned, "OK" if "已净化" in cleaned or "ok:" in cleaned else "INFO")
-        proc.wait()
-        toolbox_core.clear_watcher_pid(key, pid=proc.pid)
-        self.watchers[key] = None
-        self._external_watchers[key] = None
-        self._emit_state()
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    cleaned = line.rstrip()
+                    if cleaned:
+                        self.append_log(cleaned, "OK" if "已净化" in cleaned or "ok:" in cleaned else "INFO")
+            proc.wait()
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            toolbox_core.clear_watcher_pid(key, pid=proc.pid)
+            with self._watcher_lock:
+                if self.watchers.get(key) is proc:
+                    self.watchers[key] = None
+            self._external_watchers[key] = None
+            self._emit_state()
 
     @Slot(str)
     def toggleWatcher(self, key: str) -> None:
         """启停剪贴板或截图后台守护子进程（兼容跨进程 PID 管理）。"""
         label = WATCHER_DISPLAY_NAMES.get(key, key)
-        existing = self.watchers.get(key)
+        with self._watcher_lock:
+            existing = self.watchers.get(key)
         if existing is not None and existing.poll() is None:
-            existing.terminate()
             self.append_log(f"正在停止「{label}」守护进程...", "WARN")
+
+            def _stop_local(p: subprocess.Popen[Any] = existing) -> None:
+                try:
+                    p.terminate()
+                    p.wait(timeout=2.0)
+                except Exception:
+                    try:
+                        p.kill()
+                        p.wait(timeout=1.0)
+                    except Exception:
+                        pass
+
+            threading.Thread(target=_stop_local, daemon=True).start()
             self._emit_state()
             return
 
@@ -622,10 +665,11 @@ class ToolboxBackend(QObject):
         }
         script_name = script_map.get(key)
         if not script_name:
-            self.append_log(f"未知守护类型: {key}", "ERROR")
+            self.append_log(f"未知守护类型: {key}", "ERR")
             return
         proc = toolbox_core.start_background_python(script_name, ["--watch"])
-        self.watchers[key] = proc
+        with self._watcher_lock:
+            self.watchers[key] = proc
         self.append_log(f"已启动「{label}」守护进程 (PID {proc.pid})", "OK")
         self._emit_state()
         threading.Thread(
@@ -783,9 +827,122 @@ class ToolboxBackend(QObject):
 
         threading.Thread(target=_ask_install, daemon=True).start()
 
+    def _update_downloads_section(self, mutator: Any) -> dict[str, Any]:
+        """更新本地配置中的 downloads 节点，并同步刷新内存中状态。"""
+        dl_cfg = dict(self.cfg.get("downloads", {}))
+        mutator(dl_cfg)
+        update_local_config("downloads", dl_cfg)
+        self.cfg["downloads"] = dl_cfg
+        self._emit_state()
+        return toolbox_core.resolve_download_dirs(self.cfg)
+
+    @Slot(result=str)
+    def pickDownloadDir(self) -> str:
+        """弹出原生系统目录选择框以添加自定义下载整理目录。"""
+        folder = QFileDialog.getExistingDirectory(
+            self._host_window,
+            "添加要整理的下载目录",
+            str(toolbox_core.get_default_downloads_dir()),
+        )
+        return folder or ""
+
+    @Slot(str, result=str)
+    def addDownloadDir(self, raw_path: str) -> str:
+        """校验并将新的自定义下载目录加入整理列表，同时持久化到本地配置。"""
+        text = str(raw_path or "").strip()
+        if not text:
+            return json.dumps({"ok": False, "error": "请输入或选择要添加的文件夹路径"}, ensure_ascii=False)
+
+        blocked, reason = toolbox_core.is_high_risk_path(text)
+        if blocked:
+            self.append_log(reason, "ERR")
+            return json.dumps({"ok": False, "error": reason}, ensure_ascii=False)
+
+        expanded = toolbox_core.expand_path(text)
+        resolved = expanded.resolve(strict=False)
+        if not resolved.is_dir():
+            msg = f"目标目录不存在或不是有效文件夹: {resolved}"
+            self.append_log(msg, "WARN")
+            return json.dumps({"ok": False, "error": msg}, ensure_ascii=False)
+
+        new_key = toolbox_core._normalize_path_key(resolved)
+        default_key = toolbox_core._normalize_path_key(toolbox_core.get_default_downloads_dir())
+        if new_key == default_key:
+            def _enable_default(dl_cfg: dict[str, Any]) -> None:
+                dl_cfg["include_default_downloads"] = True
+
+            dl_state = self._update_downloads_section(_enable_default)
+            msg = "该路径为系统默认下载目录，已为您开启系统默认下载目录整理"
+            self.append_log(msg, "INFO")
+            return json.dumps({"ok": True, "message": msg, "downloadsConfig": dl_state}, ensure_ascii=False)
+
+        cur_info = toolbox_core.resolve_download_dirs(self.cfg)
+        existing_keys = {toolbox_core._normalize_path_key(item["path"]) for item in cur_info["customDirs"]}
+        if new_key in existing_keys:
+            return json.dumps({"ok": False, "error": "该目录已在整理列表中"}, ensure_ascii=False)
+
+        def _append_dir(dl_cfg: dict[str, Any]) -> None:
+            merged = [item["path"] for item in cur_info["customDirs"]]
+            merged.append(str(resolved))
+            dl_cfg["target_dirs"] = merged
+
+        dl_state = self._update_downloads_section(_append_dir)
+        self.append_log(f"已添加自定义下载整理目录: {resolved}", "OK")
+        return json.dumps(
+            {"ok": True, "message": f"已添加目录：{resolved.name or resolved}", "downloadsConfig": dl_state},
+            ensure_ascii=False,
+        )
+
+    @Slot(str, result=str)
+    def removeDownloadDir(self, raw_path: str) -> str:
+        """从自定义整理列表中移除指定目录（兼容清理旧版 target_dir 字段）。"""
+        remove_key = toolbox_core._normalize_path_key(raw_path)
+        cur_info = toolbox_core.resolve_download_dirs(self.cfg)
+        remaining = [
+            item["path"]
+            for item in cur_info["customDirs"]
+            if toolbox_core._normalize_path_key(item["path"]) != remove_key
+        ]
+
+        def _remove_dir(dl_cfg: dict[str, Any]) -> None:
+            dl_cfg["target_dirs"] = remaining
+            legacy = str(dl_cfg.get("target_dir") or "").strip()
+            if legacy and toolbox_core._normalize_path_key(legacy) == remove_key:
+                dl_cfg["target_dir"] = ""
+
+        dl_state = self._update_downloads_section(_remove_dir)
+        self.append_log(f"已移除自定义下载目录: {raw_path}", "INFO")
+        return json.dumps({"ok": True, "downloadsConfig": dl_state}, ensure_ascii=False)
+
+    @Slot(bool, result=str)
+    def setIncludeDefaultDownloads(self, enabled: bool) -> str:
+        """开关是否将系统默认下载目录纳入整理范围。"""
+        def _set_flag(dl_cfg: dict[str, Any]) -> None:
+            dl_cfg["include_default_downloads"] = bool(enabled)
+
+        dl_state = self._update_downloads_section(_set_flag)
+        label = "已启用系统默认下载目录整理" if enabled else "已暂停系统默认下载目录整理（仅整理自定义目录）"
+        self.append_log(label, "INFO")
+        return json.dumps({"ok": True, "message": label, "downloadsConfig": dl_state}, ensure_ascii=False)
+
+    @Slot(str)
+    def openDownloadDir(self, raw_path: str) -> None:
+        """在资源管理器中打开指定下载目录。"""
+        target = toolbox_core.expand_path(raw_path) if str(raw_path or "").strip() else toolbox_core.get_default_downloads_dir()
+        if target.is_dir() and os.name == "nt":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        else:
+            self.append_log(f"目录尚不存在: {target}", "WARN")
+
     @Slot(bool)
     def runDownloads(self, dry_run: bool) -> None:
-        """演练预览或二次确认后整理下载目录。"""
+        """演练预览或二次确认后整理全部已启用的下载目录。"""
+        dl_state = toolbox_core.resolve_download_dirs(self.cfg)
+        if not dl_state["effectiveDirs"]:
+            msg = "尚未启用任何下载整理目录，请点击「整理范围」添加或启用至少一个目录"
+            self.append_log(msg, "WARN")
+            self._emit_feedback("downloads", msg, is_error=True, duration_ms=3200)
+            return
 
         def _task() -> None:
             preview_cmd = toolbox_core.build_ps_command("organize-downloads.ps1", ["-DryRun"])
@@ -803,12 +960,14 @@ class ToolboxBackend(QObject):
 
             action_lines = [ln for ln in p_out.splitlines() if "[演练]" in ln]
             if not action_lines:
-                self.append_log(p_out or "下载目录当前已整洁，无需整理", "OK")
+                self.append_log(p_out or "已启用的下载目录当前均已整洁，无需整理", "OK")
                 return
 
+            dir_count = len(dl_state["effectiveDirs"])
+            scope_note = f"共 {dir_count} 个目录，" if dir_count > 1 else ""
             if not self._request_confirm_sync(
                 title="确认整理下载目录",
-                message=f"演练预检发现以下 {len(action_lines)} 项待处理文件（过期安装包仅移入回收站）：",
+                message=f"演练预检（{scope_note}过期安装包仅移入回收站）发现以下 {len(action_lines)} 项待处理文件：",
                 detail_text="\n".join(action_lines),
                 confirm_text="确认执行整理",
                 variant="primary",
@@ -896,6 +1055,99 @@ class ToolboxBackend(QObject):
                 self.append_log(k_out or f"端口 {port} 处理完成", "OK" if k_code == 0 else "ERR")
 
         self._run_module_async("port", f"清理端口 {port}", _task)
+
+    @Slot()
+    def refreshSteamDirect(self) -> None:
+        """后台无阻塞探测物理/虚拟网卡及 Steam 下载直连实时状态。"""
+        def _probe() -> None:
+            res = steam_direct.run_action("status", timeout=25)
+            if not self._destroyed:
+                self.steamDirectChanged.emit(json.dumps(res, ensure_ascii=False))
+
+        threading.Thread(target=_probe, daemon=True).start()
+
+    @Slot()
+    def verifySteamDirect(self) -> None:
+        """后台实时探测核心 Steam CDN 域名当前 DNS 与路由出口网卡。"""
+        def _task() -> None:
+            res = steam_direct.run_action("verify", timeout=35)
+            if not self._destroyed:
+                self.steamDirectChanged.emit(json.dumps(res, ensure_ascii=False))
+            if res.get("ok"):
+                checks = res.get("checks") or []
+                phys_cnt = sum(1 for item in checks if item.get("viaPhysical"))
+                self.append_log(
+                    f"Steam 下载出口核验：{phys_cnt}/{len(checks)} 个核心节点走物理网卡直连"
+                    + (f"（物理网卡 {res.get('physicalAlias')}）" if res.get("physicalAlias") else ""),
+                    "OK" if phys_cnt == len(checks) and checks else "WARN",
+                )
+            else:
+                self.append_log(res.get("error") or "Steam 下载出口核验失败", "ERR")
+
+        self._run_module_async("steam", "核验 Steam 出口", _task)
+
+    @Slot(bool)
+    def toggleSteamDirect(self, enable: bool) -> None:
+        """开启或关闭 Steam 下载物理直连分流（写操作自动请求管理员 UAC 授权）。"""
+        action = "enable" if enable else "disable"
+        label = "开启 Steam 下载物理直连" if enable else "关闭 Steam 下载物理直连"
+
+        def _task() -> None:
+            res = steam_direct.run_action(action, timeout=65)
+            if not res.get("ok"):
+                err = res.get("error") or f"{label}失败"
+                self.append_log(err, "WARN" if res.get("canceled") else "ERR")
+                self._emit_feedback("steam", err, is_error=not bool(res.get("canceled")), duration_ms=3200)
+                status_res = steam_direct.run_action("status", timeout=20)
+                if not self._destroyed:
+                    self.steamDirectChanged.emit(json.dumps(status_res, ensure_ascii=False))
+                return
+
+            if enable:
+                msg = (
+                    f"已开启 Steam 物理直连：共映射 {res.get('domainCount', 0)} 个 CDN 节点、"
+                    f"{res.get('routeCount', 0)} 条直连路由（出口：{res.get('physicalAlias', '物理网卡')}）"
+                )
+                self.append_log(msg, "OK")
+                self._emit_feedback("steam", "已开启物理直连（不走 VPN 流量）", is_error=False, duration_ms=2800)
+                verified = steam_direct.run_action("verify", timeout=35)
+                if not self._destroyed:
+                    self.steamDirectChanged.emit(json.dumps(verified if verified.get("ok") else res, ensure_ascii=False))
+            else:
+                msg = f"已关闭 Steam 物理直连（已清除 {res.get('removedRoutes', 0)} 条路由并还原 Hosts）"
+                self.append_log(msg, "INFO")
+                self._emit_feedback("steam", "已恢复默认网络配置", is_error=False, duration_ms=2200)
+                if not self._destroyed:
+                    self.steamDirectChanged.emit(json.dumps(res, ensure_ascii=False))
+
+        self._run_module_async("steam", label, _task)
+
+    @Slot()
+    def syncSteamDirectNodes(self) -> None:
+        """增量扫描最新 Steam 下载日志并同步新增 CDN 节点至物理直连路由。"""
+        def _task() -> None:
+            res = steam_direct.run_action("sync", timeout=65)
+            if not res.get("ok"):
+                err = res.get("error") or "同步下载节点失败"
+                self.append_log(err, "WARN" if res.get("canceled") else "ERR")
+                self._emit_feedback("steam", err, is_error=not bool(res.get("canceled")), duration_ms=3000)
+                return
+            self.append_log(
+                f"已同步 Steam 下载节点：当前共 {res.get('domainCount', 0)} 个 CDN 域名走物理直连",
+                "OK",
+            )
+            self._emit_feedback("steam", f"已同步 {res.get('domainCount', 0)} 个节点", is_error=False, duration_ms=2400)
+            verified = steam_direct.run_action("verify", timeout=35)
+            if not self._destroyed:
+                self.steamDirectChanged.emit(json.dumps(verified if verified.get("ok") else res, ensure_ascii=False))
+
+        self._run_module_async("steam", "同步 Steam 节点", _task)
+
+    @Slot(result=str)
+    def getSteamDirectMihomoYaml(self) -> str:
+        """生成结合当前探测到下载节点的 Clash / Mihomo 永久直连覆写 YAML 规则。"""
+        cached = steam_direct.read_cached_state()
+        return steam_direct.generate_mihomo_bypass_yaml(cached.get("discoveredDomains"))
 
     @Slot()
     def toggleContextMenu(self) -> None:
@@ -1024,15 +1276,20 @@ class ToolboxBackend(QObject):
 
     @Slot()
     def abortTasks(self) -> None:
-        """强行中止所有正在执行的可中断子进程任务。"""
+        """强行中止所有正在执行的可中断子进程任务，并设置中止标记防止后续步骤继续运行。"""
         with self._task_lock:
             items = list(self._active_procs.items())
         if not items:
             return
         for _key, proc in items:
             try:
+                setattr(proc, "_aborted_by_user", True)
                 if proc.poll() is None:
                     proc.terminate()
+                    try:
+                        proc.wait(timeout=0.8)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
             except OSError:
                 pass
         self.append_log("已发送任务中止信号", "WARN")
@@ -1040,13 +1297,22 @@ class ToolboxBackend(QObject):
     @Slot()
     def clearLogs(self) -> None:
         """清空日志缓存并通知前端同步重置。"""
-        self._logs.clear()
+        with self._logs_lock:
+            self._logs.clear()
         if not self._destroyed:
             self.logsCleared.emit()
 
     @Slot(str)
     def copyText(self, text: str) -> None:
         """复制文本至系统剪贴板。"""
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(text)
+
+    @Slot(str)
+    def copySensitiveText(self, text: str) -> None:
+        """复制含凭证/连接信息的文本（先更新快照标记以跳过剪贴板历史落盘）。"""
+        self._last_clip_snapshot = text
         cb = QApplication.clipboard()
         if cb is not None:
             cb.setText(text)
@@ -1192,6 +1458,18 @@ class ToolboxBackend(QObject):
         cb = QApplication.clipboard()
         return cb.text() if cb is not None else ""
 
+    @staticmethod
+    def _get_default_hotstring_keys() -> set[str]:
+        """安全读取默认配置中的快捷短语触发词集合，用于判定是否需写入删除墓碑。"""
+        try:
+            if toolbox_core.DEFAULT_CONFIG_PATH.exists():
+                default_hs = toolbox_core._load_json_dict(toolbox_core.DEFAULT_CONFIG_PATH).get("hotstrings", {})
+                if isinstance(default_hs, dict):
+                    return {str(k).strip() for k in default_hs.keys() if str(k).strip()}
+        except Exception:
+            pass
+        return set()
+
     @Slot(str, str, str)
     def saveHotstring(self, old_trigger: str, trigger: str, content: str) -> None:
         """新增或修改快捷短语并写入 config.local.json + 同步 TSV/AHK。"""
@@ -1205,7 +1483,10 @@ class ToolboxBackend(QObject):
         hotstrings = dict(self.cfg.get("hotstrings", {}))
         old = old_trigger.strip()
         if old and old != trig:
-            hotstrings.pop(old, None)
+            if old in self._get_default_hotstring_keys():
+                hotstrings[old] = ""
+            else:
+                hotstrings.pop(old, None)
         hotstrings[trig] = content
         update_local_config("hotstrings", hotstrings)
         self.cfg = toolbox_core.load_config_safe()[0]
@@ -1218,12 +1499,17 @@ class ToolboxBackend(QObject):
 
     @Slot(str)
     def deleteHotstring(self, trigger: str) -> None:
-        """删除一条快捷短语并同步至本地配置与 AHK。"""
+        """删除一条快捷短语（若源自默认配置则写入空串墓碑防止下次合并复活）。"""
         trig = trigger.strip()
         hotstrings = dict(self.cfg.get("hotstrings", {}))
         if trig not in hotstrings:
             return
-        hotstrings.pop(trig, None)
+
+        if trig in self._get_default_hotstring_keys():
+            hotstrings[trig] = ""
+        else:
+            hotstrings.pop(trig, None)
+
         update_local_config("hotstrings", hotstrings)
         self.cfg = toolbox_core.load_config_safe()[0]
         sync_ahk_config.sync_ahk_settings()
@@ -1463,7 +1749,7 @@ class ToolboxBackend(QObject):
                     summary = self._resolve_watcher_summary()
                     is_on = summary["clipboardRunning"] if w_key == "clipboard" else summary["screenshotRunning"]
                     if want_on != is_on:
-                        QTimer.singleShot(0, lambda k=w_key: self.toggleWatcher(k))
+                        QTimer.singleShot(0, self, lambda k=w_key: self.toggleWatcher(k))
                     notes.append(f"{WATCHER_DISPLAY_NAMES.get(w_key, w_key)}={'运行' if want_on else '停止'}")
 
             # 4. 启动安全网页或本地目录/应用
@@ -1518,9 +1804,11 @@ class ToolboxBackend(QObject):
     def scanDiskSpace(self, target_dir: str, min_mb: int = 10) -> None:
         """异步扫描大文件与常见开发缓存目录。"""
         scan_path = (target_dir or "").strip() or str(Path.home() / "Downloads")
+        safe_min = max(1, int(min_mb))
+        self._last_disk_scan = (scan_path, safe_min)
 
         def _task() -> None:
-            res = system_inspector.scan_large_items(scan_path, top_n=25, min_mb=max(1, int(min_mb)))
+            res = system_inspector.scan_large_items(scan_path, top_n=25, min_mb=safe_min)
             if not self._destroyed:
                 self.diskScanReady.emit(json.dumps(res, ensure_ascii=False))
             if res.get("ok"):
@@ -1556,31 +1844,42 @@ class ToolboxBackend(QObject):
             ok, msg = system_inspector.move_to_recycle_bin(target)
             self.append_log(msg, "OK" if ok else "ERR")
             if ok and not self._destroyed:
-                res = system_inspector.scan_large_items(str(target.parent), top_n=25, min_mb=5)
+                last_dir, last_min = self._last_disk_scan
+                rescan_dir = last_dir if Path(last_dir).is_dir() else str(target.parent)
+                res = system_inspector.scan_large_items(rescan_dir, top_n=25, min_mb=last_min)
                 self.diskScanReady.emit(json.dumps(res, ensure_ascii=False))
 
         self._run_module_async("recycle", "移入回收站", _task)
 
     def _stream_external_am_output(self, proc: subprocess.Popen[Any]) -> None:
-        if proc.stdout is not None:
-            for line in proc.stdout:
-                cleaned = line.rstrip()
-                if cleaned:
-                    self.append_log(cleaned, "OK" if "已启动" in cleaned else "INFO")
-        proc.wait()
-        if self._external_am_proc is proc:
-            self._external_am_proc = None
-        self._emit_state()
+        try:
+            if proc.stdout is not None:
+                for line in proc.stdout:
+                    cleaned = line.rstrip()
+                    if cleaned:
+                        self.append_log(cleaned, "OK" if "已启动" in cleaned else "INFO")
+            proc.wait()
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            with self._am_lock:
+                if self._external_am_proc is proc:
+                    self._external_am_proc = None
+            self._emit_state()
 
     def _launch_external_air_mouse(self, mode: str | None = None) -> bool:
         try:
             proc = air_mouse_bridge.start_external_service(self.cfg, mode=mode)
         except Exception as exc:
             self.append_log(f"无法启动外置空中飞鼠模块: {exc}", "ERR")
-            self._emit_feedback("global", str(exc), is_error=True)
+            self._emit_feedback("global", str(exc), is_error=True, duration_ms=3000)
             self._emit_state()
             return False
-        self._external_am_proc = proc
+        with self._am_lock:
+            self._external_am_proc = proc
         self.append_log(f"已启动外置「手机空中飞鼠」服务 (PID {proc.pid})", "OK")
         self._emit_state()
         threading.Thread(
@@ -1588,60 +1887,94 @@ class ToolboxBackend(QObject):
         ).start()
         return True
 
-    @Slot()
-    def toggleAirMouse(self) -> None:
-        """通过外置黑盒适配层启停独立空中飞鼠模块（零源码依赖）。"""
-        st = air_mouse_bridge.probe_status(self.cfg)
-        local_alive = self._external_am_proc is not None and self._external_am_proc.poll() is None
-        if st.get("running") or local_alive:
-            stopped = air_mouse_bridge.stop_external_service(self.cfg)
+    def _stop_managed_air_mouse_sync(self) -> bool:
+        stopped = air_mouse_bridge.stop_external_service(self.cfg)
+        with self._am_lock:
             proc = self._external_am_proc
-            if not stopped and proc is not None and proc.poll() is None:
+            self._external_am_proc = None
+        if proc is not None:
+            if proc.poll() is None:
                 try:
                     proc.terminate()
+                    proc.wait(timeout=2.0)
                     stopped = True
                 except Exception:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=1.0)
+                        stopped = True
+                    except Exception:
+                        pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
                     pass
-            self._external_am_proc = None
-            if stopped:
-                self.append_log("已停止外置「手机空中飞鼠」服务", "WARN")
-            self._emit_state()
-            return
-        self._launch_external_air_mouse()
+        return stopped
+
+    @Slot()
+    def toggleAirMouse(self) -> None:
+        """异步通过外置黑盒适配层启停独立空中飞鼠模块（不阻塞 Qt 主线程）。"""
+        def _task() -> None:
+            with self._am_lock:
+                st = air_mouse_bridge.probe_status(self.cfg)
+                local_alive = self._external_am_proc is not None and self._external_am_proc.poll() is None
+                if st.get("running") or local_alive:
+                    stopped = self._stop_managed_air_mouse_sync()
+                    if stopped:
+                        self.append_log("已停止外置「手机空中飞鼠」服务", "WARN")
+                    else:
+                        self.append_log("停止外置「手机空中飞鼠」服务未确认，请检查状态", "WARN")
+                    self._emit_state()
+                    return
+                self._launch_external_air_mouse()
+
+        self._run_module_async("air_mouse", "切换空中飞鼠", _task)
 
     @Slot(str)
     def setAirMouseMode(self, mode: str) -> None:
-        """保存外置飞鼠默认传输模式（dual/bluetooth/wifi），运行中则平滑重启切换。"""
+        """异步保存外置飞鼠默认传输模式并在运行中平滑重启切换。"""
         normalized = air_mouse_bridge.normalize_mode(mode)
-        ext_cfg = dict(self.cfg.get("external_modules", {}))
-        am_cfg = dict(ext_cfg.get("air_mouse", {}))
-        am_cfg["mode"] = normalized
-        ext_cfg["air_mouse"] = am_cfg
-        self.cfg["external_modules"] = ext_cfg
-        update_local_config("external_modules", ext_cfg)
-        self.append_log(f"外置空中飞鼠传输模式已设为: {normalized}", "OK")
 
-        st = air_mouse_bridge.probe_status(self.cfg)
-        local_alive = self._external_am_proc is not None and self._external_am_proc.poll() is None
-        if st.get("running") or local_alive:
-            air_mouse_bridge.stop_external_service(self.cfg)
-            if self._external_am_proc is not None and self._external_am_proc.poll() is None:
-                try:
-                    self._external_am_proc.terminate()
-                except Exception:
-                    pass
-            self._external_am_proc = None
-            self._launch_external_air_mouse(mode=normalized)
-        else:
-            self._emit_state()
+        def _task() -> None:
+            with self._am_lock:
+                raw_ext = self.cfg.get("external_modules")
+                ext_cfg = dict(raw_ext) if isinstance(raw_ext, dict) else {}
+                raw_am = ext_cfg.get("air_mouse")
+                am_cfg = dict(raw_am) if isinstance(raw_am, dict) else {}
+                am_cfg["mode"] = normalized
+                ext_cfg["air_mouse"] = am_cfg
+                self.cfg["external_modules"] = ext_cfg
+                update_local_config("external_modules", ext_cfg)
+                self.append_log(f"外置空中飞鼠传输模式已设为: {normalized}", "OK")
+
+                st = air_mouse_bridge.probe_status(self.cfg)
+                local_alive = self._external_am_proc is not None and self._external_am_proc.poll() is None
+                if st.get("running") or local_alive:
+                    self._stop_managed_air_mouse_sync()
+                    self._launch_external_air_mouse(mode=normalized)
+                else:
+                    self._emit_state()
+
+        self._run_module_async("air_mouse", "切换飞鼠传输模式", _task)
+
+    @Slot()
+    def requestAirMousePairingInfo(self) -> None:
+        """在后台线程拉取飞鼠配对二维码信息并通过信号回传，避免阻塞 UI 线程。"""
+        def _probe() -> None:
+            info = air_mouse_bridge.fetch_pairing_info(self.cfg)
+            if not self._destroyed:
+                self.airMousePairingReady.emit(json.dumps(info, ensure_ascii=False))
+
+        threading.Thread(target=_probe, daemon=True).start()
 
     @Slot(result=str)
     def getAirMousePairingInfo(self) -> str:
-        """通过外置黑盒 CLI 契约查询空中飞鼠配对连接信息与二维码 Data URI。"""
+        """同步兼容接口：查询空中飞鼠配对连接信息与二维码 Data URI。"""
         return json.dumps(air_mouse_bridge.fetch_pairing_info(self.cfg), ensure_ascii=False)
 
     def shutdown_cleanup(self) -> None:
-        """销毁期清理定时器、阻塞弹窗事件、运行任务及全部守护子进程。"""
+        """销毁期清理定时器、阻塞弹窗事件、运行任务、守护进程与外置飞鼠服务。"""
         self._destroyed = True
         self._heartbeat_timer.stop()
         self._clip_timer.stop()
@@ -1657,7 +1990,9 @@ class ToolboxBackend(QObject):
             evt.set()
         self._pending_confirms.clear()
         self.abortTasks()
-        for key, proc in self.watchers.items():
+        with self._watcher_lock:
+            watcher_items = list(self.watchers.items())
+        for key, proc in watcher_items:
             if proc is not None and proc.poll() is None:
                 try:
                     proc.terminate()
@@ -1667,17 +2002,25 @@ class ToolboxBackend(QObject):
                         proc.kill()
                     except Exception:
                         pass
-            toolbox_core.clear_watcher_pid(key, pid=proc.pid if proc is not None else None)
-        if self._external_am_proc is not None and self._external_am_proc.poll() is None:
-            try:
-                self._external_am_proc.terminate()
-                self._external_am_proc.wait(timeout=1.5)
-            except Exception:
+            if proc is not None and proc.stdout is not None:
                 try:
-                    self._external_am_proc.kill()
-                except Exception:
+                    proc.stdout.close()
+                except OSError:
                     pass
-        self._external_am_proc = None
+            toolbox_core.clear_watcher_pid(key, pid=proc.pid if proc is not None else None)
+        with self._am_lock:
+            am_proc = self._external_am_proc
+            am_alive = am_proc is not None and am_proc.poll() is None
+        if am_alive:
+            self._stop_managed_air_mouse_sync()
+        elif am_proc is not None:
+            with self._am_lock:
+                self._external_am_proc = None
+            if am_proc.stdout is not None:
+                try:
+                    am_proc.stdout.close()
+                except OSError:
+                    pass
 
 
 class ConvenientToolboxWindow(QMainWindow):
@@ -1731,6 +2074,8 @@ class ConvenientToolboxWindow(QMainWindow):
         self.backend.studioResultReady.connect(lambda p: self._push_to_js("studioResultReady", p))
         self.backend.sysMetricsUpdated.connect(lambda p: self._push_to_js("sysMetricsUpdated", p))
         self.backend.diskScanReady.connect(lambda p: self._push_to_js("diskScanReady", p))
+        self.backend.airMousePairingReady.connect(lambda p: self._push_to_js("airMousePairingReady", p))
+        self.backend.steamDirectChanged.connect(lambda p: self._push_to_js("steamDirectChanged", p))
 
         self.view.load(QUrl.fromLocalFile(str(ASSETS_DIR / "index.html")))
 
@@ -1750,18 +2095,23 @@ class ConvenientToolboxWindow(QMainWindow):
             )
 
     def closeEvent(self, event: QCloseEvent) -> None:
-        """退出前检查后台守护进程与活跃任务，确认后安全停机。"""
-        alive_watchers = [
-            WATCHER_DISPLAY_NAMES.get(k, k)
-            for k, p in self.backend.watchers.items()
-            if p is not None and p.poll() is None
-        ]
+        """退出前检查后台守护进程、外置飞鼠服务与活跃任务，确认后安全停机。"""
+        with self.backend._watcher_lock:
+            alive_watchers = [
+                WATCHER_DISPLAY_NAMES.get(k, k)
+                for k, p in self.backend.watchers.items()
+                if p is not None and p.poll() is None
+            ]
+        with self.backend._am_lock:
+            am_alive = self.backend._external_am_proc is not None and self.backend._external_am_proc.poll() is None
         with self.backend._task_lock:
             active_tasks = [v for k, v in self.backend._running_tasks.items() if k != "refresh"]
 
         warnings: list[str] = []
         if alive_watchers:
             warnings.append(f"后台守护仍在运行：{', '.join(alive_watchers)}")
+        if am_alive:
+            warnings.append("手机空中飞鼠后台服务仍在运行")
         if active_tasks:
             warnings.append(f"任务正在执行中：{', '.join(active_tasks)}")
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+import json
 import os
 from pathlib import Path
 import random
@@ -28,6 +29,7 @@ import image_studio  # noqa: E402
 import quick_capture  # noqa: E402
 import screen_tools  # noqa: E402
 import screenshot_optimizer  # noqa: E402
+import steam_direct  # noqa: E402
 import sync_ahk_config  # noqa: E402
 import system_inspector  # noqa: E402
 import toolbox_app  # noqa: E402
@@ -316,28 +318,12 @@ def test_toolbox_core_validation_and_status(tmp_path: Path) -> None:
     assert st.python_version.startswith("3.")
     assert isinstance(st.proxy_server, str)
 
-def _wcag_luminance(hex_color: str) -> float:
-    """计算 sRGB 颜色的 WCAG 2.1 相对亮度。"""
-    h = hex_color.lstrip("#")
-    vals: list[float] = []
-    for idx in (0, 2, 4):
-        c = int(h[idx : idx + 2], 16) / 255.0
-        vals.append(c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4)
-    return 0.2126 * vals[0] + 0.7152 * vals[1] + 0.0722 * vals[2]
-
-
-def _wcag_contrast(fg_hex: str, bg_hex: str) -> float:
-    """计算两色之间的 WCAG 2.1 对比度比值。"""
-    l1 = _wcag_luminance(fg_hex)
-    l2 = _wcag_luminance(bg_hex)
-    return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
-
-
 def test_ui_theme_wcag_aa_contrast() -> None:
     """断言 Graphite 调色板全部文本组合 ≥ 4.5:1，图形边界 ≥ 3.0:1，且矢量应用图标可绘制。"""
     from PySide6.QtWidgets import QApplication
 
     _app = QApplication.instance() or QApplication([])
+    _wcag_contrast = ui_theme.wcag_contrast
     p = ui_theme.PALETTE
     text_pairs = [
         ("text_primary", "bg_surface"),
@@ -470,6 +456,7 @@ def test_toolbox_ui_layout_focus_and_states() -> None:
             clipboard_watcher_pid=24568,
             screenshot_watcher_pid=24569,
         )
+        win.backend._heartbeat_timer.stop()
         win.backend.apply_status(sample_status)
         assert _qt_wait_until(
             qt_app,
@@ -787,6 +774,269 @@ def test_toolbox_external_air_mouse_bridge_decoupling(tmp_path: Path) -> None:
     assert st_real["available"] is True and isinstance(st_real["running"], bool)
     info_real = air_mouse_bridge.fetch_pairing_info(real_cfg)
     assert info_real["available"] is True and isinstance(info_real["running"], bool)
+
+    # 4. 仅存在 pid_file 且所属进程存活、缺少 runtime_file 时仍应准确判定 running=True（防止重复拉起撞端口）
+    mock_am = tmp_path / "mock_am"
+    (mock_am / "server").mkdir(parents=True)
+    (mock_am / "logs").mkdir(parents=True)
+    (mock_am / "server" / "air_mouse_server.py").write_text("# stub\n", encoding="utf-8")
+    (mock_am / "logs" / "air_mouse_pid.json").write_text(f'{{"pid": {os.getpid()}}}', encoding="utf-8")
+    mock_cfg = {"external_modules": {"air_mouse": {"enabled": True, "dir": str(mock_am), "mode": "dual"}}}
+    st_pid_fallback = air_mouse_bridge.probe_status(mock_cfg)
+    assert st_pid_fallback["available"] is True
+    assert st_pid_fallback["running"] is True
+    assert st_pid_fallback["pid"] == os.getpid()
+
+
+def test_downloads_multi_dir_resolution_and_safety_guard(tmp_path: Path, monkeypatch: Any) -> None:
+    """校验多下载目录解析去重、高危路径拦截以及前端面板多目录增删持久化（隔离临时配置）。"""
+    # 1. 安全护栏校验
+    assert toolbox_core.is_high_risk_path("C:\\")[0] is True
+    assert toolbox_core.is_high_risk_path("C:\\Windows\\System32")[0] is True
+    assert toolbox_core.is_high_risk_path(os.environ.get("USERPROFILE", str(Path.home())))[0] is True
+    assert toolbox_core.is_high_risk_path(ROOT_DIR)[0] is True
+
+    dir_a = tmp_path / "BrowserDownloads"
+    dir_b = tmp_path / "IdmDownloads"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    assert toolbox_core.is_high_risk_path(dir_a)[0] is False
+
+    # 2. 多目录合并去重与兼容旧 target_dir / 对象格式 / include_default_downloads
+    fake_default = tmp_path / "DefaultDownloads"
+    fake_default.mkdir()
+    monkeypatch.setattr(toolbox_core, "get_default_downloads_dir", lambda: fake_default)
+
+    cfg = {
+        "downloads": {
+            "include_default_downloads": True,
+            "target_dir": str(dir_a),
+            "target_dirs": [
+                str(dir_a),
+                {"path": str(dir_b), "enabled": True},
+                {"path": str(tmp_path / "DisabledDir"), "enabled": False},
+                str(fake_default),
+            ],
+        }
+    }
+    resolved = toolbox_core.resolve_download_dirs(cfg)
+    assert resolved["includeDefault"] is True
+    assert len(resolved["customDirs"]) == 2
+    assert [d["path"] for d in resolved["customDirs"]] == [str(dir_a.resolve()), str(dir_b.resolve())]
+    assert len(resolved["effectiveDirs"]) == 3
+
+    cfg_no_def = {
+        "downloads": {
+            "include_default_downloads": False,
+            "target_dirs": [str(dir_b)],
+        }
+    }
+    resolved_no_def = toolbox_core.resolve_download_dirs(cfg_no_def)
+    assert resolved_no_def["includeDefault"] is False
+    assert resolved_no_def["effectiveDirs"] == [str(dir_b.resolve())]
+
+    # 3. 隔离本地配置文件验证后端增删目录 Slot 逻辑
+    isolated_local = tmp_path / "config.local.json"
+    monkeypatch.setattr(
+        toolbox_app,
+        "update_local_config",
+        lambda sec, val: common_config.update_local_config(sec, val, local_path=isolated_local),
+    )
+
+    from PySide6.QtWidgets import QApplication
+
+    _qt_app = QApplication.instance() or QApplication([])
+    win = toolbox_app.ConvenientToolboxWindow()
+    try:
+        win.backend.cfg["downloads"] = {
+            "include_default_downloads": True,
+            "target_dir": "",
+            "target_dirs": [],
+            "expire_installer_days": 30,
+        }
+        # 拒绝高危路径
+        bad_res = json.loads(win.backend.addDownloadDir("C:\\"))
+        assert bad_res["ok"] is False and "安全护栏拦截" in bad_res["error"]
+
+        # 添加自定义目录并验证写入隔离 config.local.json 且保留原有字段
+        ok_res = json.loads(win.backend.addDownloadDir(str(dir_a)))
+        assert ok_res["ok"] is True
+        assert any(d["path"] == str(dir_a.resolve()) for d in ok_res["downloadsConfig"]["customDirs"])
+        persisted = json.loads(isolated_local.read_text(encoding="utf-8"))
+        assert persisted["downloads"]["expire_installer_days"] == 30
+        assert str(dir_a.resolve()) in persisted["downloads"]["target_dirs"]
+
+        # 重复添加拦截
+        dup_res = json.loads(win.backend.addDownloadDir(str(dir_a)))
+        assert dup_res["ok"] is False
+
+        # 开关系统默认目录
+        toggle_res = json.loads(win.backend.setIncludeDefaultDownloads(False))
+        assert toggle_res["ok"] is True and toggle_res["downloadsConfig"]["includeDefault"] is False
+
+        # 移除自定义目录
+        rm_res = json.loads(win.backend.removeDownloadDir(str(dir_a)))
+        assert rm_res["ok"] is True and rm_res["downloadsConfig"]["customDirs"] == []
+    finally:
+        win.backend.shutdown_cleanup()
+        win.close()
+        _qt_app.processEvents()
+
+
+def test_toolbox_audit_hardening_regression(tmp_path: Path, monkeypatch: Any) -> None:
+    """回归校验全仓审计 P0/P1 修复：专注分钟数校验、probe_environment、Token剪贴板拒落盘、损坏配置自愈、UNC拦截与中止标志。"""
+    # 1. validate_focus_minutes 与 probe_environment 存在且合法校验
+    assert toolbox_core.validate_focus_minutes("45") == 45
+    assert toolbox_core.validate_focus_minutes(0) == 0
+    with pytest.raises(ValueError):
+        toolbox_core.validate_focus_minutes("9999")
+    with pytest.raises(ValueError):
+        toolbox_core.validate_focus_minutes("-5")
+    env_st = toolbox_core.probe_environment({})
+    assert env_st.python_version.startswith("3.")
+
+    # 2. 剪贴板历史拦截 URL Token / WxPusher / Bearer 及数值跨年排序不丢新条
+    store = clipboard_history.ClipboardHistoryStore(tmp_path / "clip_audit.json", max_items=10)
+    assert store.add("https://192.168.137.1:8765/?token=secret_abc_123&hp=8764") is None
+    assert store.add("AT_1234567890abcdefghijklmnop") is None
+    assert store.add("Bearer abcdefghijklmnop") is None
+
+    # 跨年旧条目（"12-31"）与新条目（"01-01"），按 updated_ts 排序必须保留新条目
+    old_dec = store.add("dec_old")
+    assert old_dec is not None
+    with store._lock:
+        store._items[0]["timestamp"] = "12-31 23:59:59"
+        store._items[0]["updated_ts"] = 100.0
+    for idx in range(10):
+        item = store.add(f"jan_new_{idx}")
+        assert item is not None
+    listed = store.list_items()
+    assert all(x["text"] != "dec_old" for x in listed)
+
+    # 3. update_local_config 遇损坏 JSON 自动备份并恢复可写
+    broken_cfg = tmp_path / "config.local.json"
+    broken_cfg.write_text("{broken json!!!", encoding="utf-8")
+    common_config.update_local_config("proxy", {"server": "127.0.0.1:7890"}, local_path=broken_cfg)
+    assert json.loads(broken_cfg.read_text(encoding="utf-8"))["proxy"]["server"] == "127.0.0.1:7890"
+    assert list(tmp_path.glob("config.local.json.broken.*.bak"))
+
+    # 4. air_mouse_bridge 拒绝 UNC 网络路径
+    unc_spec = air_mouse_bridge.resolve_module_spec(
+        {"external_modules": {"air_mouse": {"enabled": True, "dir": r"\\attacker\share\air_mouse"}}}
+    )
+    assert unc_spec.available is False
+
+    # 5. run_command_interruptible 识别 _aborted_by_user 与 deleteHotstring 墓碑机制
+    import subprocess
+
+    holder: dict[str, subprocess.Popen[Any]] = {}
+
+    def _on_started(proc: subprocess.Popen[Any]) -> None:
+        holder["p"] = proc
+        setattr(proc, "_aborted_by_user", True)
+        proc.terminate()
+
+    _rc, _out, aborted = toolbox_core.run_command_interruptible(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        on_started=_on_started,
+        timeout=5,
+    )
+    assert aborted is True
+
+    isolated_local = tmp_path / "hs_local.json"
+    monkeypatch.setattr(common_config, "LOCAL_CONFIG_PATH", isolated_local)
+    monkeypatch.setattr(toolbox_core, "LOCAL_CONFIG_PATH", isolated_local)
+    monkeypatch.setattr(
+        toolbox_app,
+        "update_local_config",
+        lambda sec, val: common_config.update_local_config(sec, val, local_path=isolated_local),
+    )
+    monkeypatch.setattr(sync_ahk_config, "sync_ahk_settings", lambda: None)
+    from PySide6.QtWidgets import QApplication
+
+    _qt_app = QApplication.instance() or QApplication([])
+    win = toolbox_app.ConvenientToolboxWindow()
+    win.backend._heartbeat_timer.stop()
+    try:
+        # 从默认配置加载一个已知默认短语（如存在）并执行 deleteHotstring，校验写回墓碑
+        default_hs = common_config._load_json_dict(toolbox_core.DEFAULT_CONFIG_PATH).get("hotstrings", {})
+        if default_hs:
+            first_key = next(iter(default_hs))
+            win.backend.deleteHotstring(first_key)
+            saved_hs = json.loads(isolated_local.read_text(encoding="utf-8"))["hotstrings"]
+            assert saved_hs[first_key] == ""
+            assert all(item["trigger"] != first_key for item in win.backend._build_hotkey_guide_data()["hotstrings"])
+    finally:
+        win.backend.shutdown_cleanup()
+        win.close()
+        _qt_app.processEvents()
+
+
+def test_steam_direct_parsing_hosts_and_readonly_status() -> None:
+    """校验 Steam 下载 CDN 日志提取、公网/Fake-IP 判定、Hosts 标记块幂等更新、Mihomo YAML 生成与只读状态探测。"""
+    # 1. Fake-IP 与公网 IP 校验
+    assert steam_direct.is_fake_ip("198.18.0.52") is True
+    assert steam_direct.is_fake_ip("198.19.255.1") is True
+    assert steam_direct.is_fake_ip("223.5.5.5") is False
+
+    assert steam_direct.is_public_ipv4("198.18.2.2") is False
+    assert steam_direct.is_public_ipv4("192.168.1.1") is False
+    assert steam_direct.is_public_ipv4("100.64.1.2") is False
+    assert steam_direct.is_public_ipv4("127.0.0.1") is False
+    assert steam_direct.is_public_ipv4("117.169.120.5") is True
+
+    # 2. 日志 CDN 提取（只收下载域名，严格排除商店/社区/登录）
+    sample_log = """
+[2026-12-04 14:54:20] HTTP/2 - cache1-sgp1.steamcontent.com (198.18.0.52:443)
+[2026-12-04 14:54:21] connect store.steampowered.com and community.steamstatic.com and api.steampowered.com
+[2026-12-04 14:54:22] HTTPS - st.dl.eccdnx.com and cache10-sgp1.steamcontent.com
+[2026-12-04 14:54:23] login.steampowered.com steamcommunity.com
+"""
+    extracted = steam_direct.extract_steam_cdn_domains_from_log(sample_log)
+    assert "cache10-sgp1.steamcontent.com" in extracted
+    assert "cache1-sgp1.steamcontent.com" in extracted
+    assert "st.dl.eccdnx.com" in extracted
+    assert "store.steampowered.com" not in extracted
+    assert "api.steampowered.com" not in extracted
+    assert "steamcommunity.com" not in extracted
+    assert "login.steampowered.com" not in extracted
+
+    # 3. Hosts 标记块幂等更新与清理（完全保留原有注释与条目）
+    orig_hosts = "# Local test\r\n127.0.0.1 localhost\r\n"
+    updated_hosts = steam_direct.build_hosts_content(
+        orig_hosts,
+        [("st.dl.eccdnx.com", "117.169.120.5"), ("cache1-sgp1.steamcontent.com", "117.169.120.6")],
+    )
+    assert "127.0.0.1 localhost" in updated_hosts
+    assert "117.169.120.5 st.dl.eccdnx.com" in updated_hosts
+    assert steam_direct.START_MARKER in updated_hosts and steam_direct.END_MARKER in updated_hosts
+
+    updated_twice = steam_direct.build_hosts_content(updated_hosts, [("st.dl.eccdnx.com", "117.169.120.9")])
+    assert updated_twice.count(steam_direct.START_MARKER) == 1
+    assert "117.169.120.5" not in updated_twice and "117.169.120.9 st.dl.eccdnx.com" in updated_twice
+
+    stripped = steam_direct.strip_hosts_block(updated_twice)
+    assert steam_direct.START_MARKER not in stripped
+    assert "127.0.0.1 localhost" in stripped
+
+    # 4. ProxyOverride 合并去重 & Mihomo YAML
+    merged_override = steam_direct.merge_proxy_override("localhost;127.*;*.steamcontent.com")
+    assert merged_override.lower().count("*.steamcontent.com") == 1
+    assert "st.dl.eccdnx.com" in merged_override
+
+    yaml_text = steam_direct.generate_mihomo_bypass_yaml(["cache10-sgp1.steamcontent.com"])
+    assert "fake-ip-filter:" in yaml_text
+    assert "DOMAIN-SUFFIX,steamcontent.com,DIRECT" in yaml_text
+    assert "cache10-sgp1.steamcontent.com" in yaml_text
+
+    # 5. 只读状态探测契约检查（无系统写操作）
+    status_res = steam_direct.run_action("status", timeout=25)
+    assert status_res.get("ok") is True
+    assert status_res.get("action") == "status"
+    assert isinstance(status_res.get("discoveredDomains"), list)
+    assert "st.dl.eccdnx.com" in status_res["discoveredDomains"]
+
+
 
 
 

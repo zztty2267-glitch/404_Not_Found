@@ -175,8 +175,10 @@ class TactileTrackpadView @JvmOverloads constructor(
 
     fun triggerRecenterRipple(x: Float = width * 0.5f, y: Float = height * 0.5f) {
         if (animScaleZero) return
-        rippleX = if (x.isFinite() && x > 0f) x else width * 0.5f
-        rippleY = if (y.isFinite() && y > 0f) y else height * 0.5f
+        val maxW = width.toFloat().coerceAtLeast(1f)
+        val maxH = height.toFloat().coerceAtLeast(1f)
+        rippleX = if (x.isFinite() && x >= 0f) x.coerceIn(0f, maxW) else maxW * 0.5f
+        rippleY = if (y.isFinite() && y >= 0f) y.coerceIn(0f, maxH) else maxH * 0.5f
         rippleStartMs = SystemClock.uptimeMillis()
         rippleRunning = true
         if (!dimmed && visualsResumed) {
@@ -221,6 +223,13 @@ class TactileTrackpadView @JvmOverloads constructor(
         if (!choreographerPosted && visualsResumed && isAttachedToWindow && !dimmed) {
             choreographerPosted = true
             Choreographer.getInstance().postFrameCallback(frameCallback)
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (!dimmed && !animScaleZero && visualsResumed && (activeTarget || activeProgress > 0.01f || touching || rippleRunning)) {
+            scheduleNextFrame()
         }
     }
 

@@ -392,6 +392,44 @@ def test_android_aurora_and_tactile_ui_modules() -> None:
     assert "TRANSPORT_BLUETOOTH" in prefs_kt
     assert "normalizedCertPin" in prefs_kt
 
+    # 触控板/滚轮条/设置抽屉交互防漂移回归断言
+    assert "padInteractionPaused" in main_kt
+    assert "wheelStripPaused" in main_kt
+    assert "settingsDrawerOpen" in main_kt
+    pad_scroll_match = re.search(
+        r"if\s*\(padScrolling\)\s*\{(?P<body>.*?)\n\s*\}\s*\n\s*\}\s*else if",
+        main_kt,
+        re.DOTALL,
+    )
+    assert pad_scroll_match is not None, "MainActivity.kt 缺少 padScrolling 分支"
+    assert "clearClickFreeze" not in pad_scroll_match.group("body"), "常开主区滚轮分支禁止调用 clearClickFreeze()"
+    wheel_listener_match = re.search(
+        r"binding\.wheelStrip\.setOnTouchListener\s*\{(?P<body>.*?)\n\s*\}\s*\n\s*\}\s*\n\s*private fun triggerRecenterFeedback",
+        main_kt,
+        re.DOTALL,
+    )
+    assert wheel_listener_match is not None, "MainActivity.kt 缺少 wheelStrip.setOnTouchListener"
+    wheel_body = wheel_listener_match.group("body")
+    assert "wheelStripPaused = true" in wheel_body
+    assert "wheelStripPaused = false" in wheel_body
+
+    # Android 安全加固与离合防误触回归断言
+    assert (RES_DIR / "xml" / "data_extraction_rules.xml").is_file()
+    assert 'android:dataExtractionRules="@xml/data_extraction_rules"' in manifest_text
+    assert 'android:exported="false"' in manifest_text
+    assert "ACCESS_NETWORK_STATE" not in manifest_text
+    assert "BLUETOOTH_ADMIN" not in manifest_text
+    assert "isValidHost" in prefs_kt
+    assert "isValidToken" in prefs_kt
+    assert "OkHostnameVerifier" in client_kt
+    assert "followRedirects(false)" in client_kt
+    assert "BOND_BONDED" in bt_transport_kt
+    assert "tapPointerAllowed" in main_kt
+    assert "wasImeVisible" in main_kt
+    assert main_kt.count("override fun onResume(") == 1
+    assert "OkHostnameVerifier.INSTANCE" not in client_kt
+    assert "rawUserInfo" in prefs_kt
+
     # 防呆：禁止在 Kotlin 代码中写未带 .toInt() 或 L 的 >= 0x80000000 颜色十六进制字面量（Kotlin 会推断为 Long）
     unsigned_hex_pattern = re.compile(r"0x[89a-fA-F][0-9a-fA-F]{7}(?!\.toInt\(\)|L)")
     for kt_path in KOTLIN_SRC_DIR.glob("*.kt"):

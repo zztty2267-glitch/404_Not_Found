@@ -34,7 +34,8 @@ if ($Port -eq 0) {
 
 $ProtectedProcessNames = @(
     "System", "Registry", "smss", "csrss", "wininit",
-    "services", "lsass", "svchost", "Memory Compression", "winlogon"
+    "services", "lsass", "svchost", "Memory Compression", "winlogon",
+    "conhost", "dwm", "sihost", "fontdrvhost"
 )
 
 function Get-PortOccupants {
@@ -43,26 +44,30 @@ function Get-PortOccupants {
     if ($Proto -in @("All", "TCP")) {
         $tcpList = @(Get-NetTCPConnection -LocalPort $TargetPort -ErrorAction SilentlyContinue)
         foreach ($conn in $tcpList) {
+            $ownerPid = [int]$conn.OwningProcess
+            if ($ownerPid -le 0) { continue }
             $list.Add([PSCustomObject]@{
                 Protocol = "TCP"
                 LocalEP  = "$($conn.LocalAddress):$($conn.LocalPort)"
                 State    = [string]$conn.State
-                PID      = [int]$conn.OwningProcess
+                PID      = $ownerPid
             })
         }
     }
     if ($Proto -in @("All", "UDP")) {
         $udpList = @(Get-NetUDPEndpoint -LocalPort $TargetPort -ErrorAction SilentlyContinue)
         foreach ($ep in $udpList) {
+            $ownerPid = [int]$ep.OwningProcess
+            if ($ownerPid -le 0) { continue }
             $list.Add([PSCustomObject]@{
                 Protocol = "UDP"
                 LocalEP  = "$($ep.LocalAddress):$($ep.LocalPort)"
                 State    = "Listen"
-                PID      = [int]$ep.OwningProcess
+                PID      = $ownerPid
             })
         }
     }
-    return $list
+    return $list.ToArray()
 }
 
 [object[]]$records = @(Get-PortOccupants -TargetPort $Port -Proto $Protocol)
@@ -74,11 +79,16 @@ if ($records.Count -eq 0) {
 
 $uniquePids = @($records | Select-Object -ExpandProperty PID -Unique | Where-Object { $_ -gt 0 })
 $procDetails = @{}
+$procStartTicks = @{}
 foreach ($pidVal in $uniquePids) {
     $cim = Get-CimInstance Win32_Process -Filter "ProcessId = $pidVal" -ErrorAction SilentlyContinue
     if ($cim) {
         $procDetails[$pidVal] = $cim
     }
+    try {
+        $pObj = Get-Process -Id $pidVal -ErrorAction Stop
+        $procStartTicks[$pidVal] = [int64]$pObj.StartTime.Ticks
+    } catch {}
 }
 
 Write-Host "`n端口 $Port 占用详情：" -ForegroundColor Cyan
@@ -99,11 +109,24 @@ $displayRows | Format-List
 
 $killablePids = New-Object System.Collections.Generic.List[int]
 foreach ($pidVal in $uniquePids) {
+    if ($pidVal -eq $PID -and -not $DryRun) {
+        Write-Host "[保护] PID $pidVal 为当前 portkill 脚本自身进程，已跳过。" -ForegroundColor Yellow
+        continue
+    }
     if ($pidVal -eq 4) {
         Write-Host "[警告] PID 4 为 Windows 系统内核进程 (System/HTTP.sys)，不可直接结束。" -ForegroundColor Yellow
         continue
     }
-    $procInfo = $procDetails[$pidVal]
+    $matchedForPid = @($records | Where-Object { $_.PID -eq $pidVal })
+    if ($matchedForPid.Count -gt 0 -and @($matchedForPid | Where-Object { $_.State -ne "TimeWait" }).Count -eq 0) {
+        Write-Host "[提示] PID $pidVal 仅保留处于 TimeWait 释放状态的连接，跳过结束。" -ForegroundColor Gray
+        continue
+    }
+    $procInfo = if ($procDetails.ContainsKey($pidVal)) { $procDetails[$pidVal] } else { $null }
+    if (-not $procInfo -and -not $procStartTicks.ContainsKey($pidVal)) {
+        Write-Host "[提示] PID $pidVal 对应进程已退出，跳过。" -ForegroundColor Gray
+        continue
+    }
     $baseName = if ($procInfo) { [System.IO.Path]::GetFileNameWithoutExtension($procInfo.Name) } else { "" }
     if (($ProtectedProcessNames -contains $baseName) -and -not $AllowCritical) {
         Write-Host "[保护] PID $pidVal ($baseName) 属于核心系统进程，默认已保护跳过（若确需处理请显式传 -AllowCritical）。" -ForegroundColor Yellow
@@ -137,17 +160,25 @@ if (-not $confirmed) {
 $latestPids = @($latestRecords | Select-Object -ExpandProperty PID -Unique)
 
 foreach ($pidVal in $killablePids) {
+    if ($pidVal -eq $PID) { continue }
     if ($latestPids -notcontains $pidVal) {
         Write-Host "[提示] PID $pidVal 已不再占用端口 $Port，跳过结束。" -ForegroundColor Gray
         continue
     }
     try {
         $liveProc = Get-Process -Id $pidVal -ErrorAction Stop
-        $expectedInfo = $procDetails[$pidVal]
+        $expectedInfo = if ($procDetails.ContainsKey($pidVal)) { $procDetails[$pidVal] } else { $null }
         if ($expectedInfo) {
             $expectedBase = [System.IO.Path]::GetFileNameWithoutExtension($expectedInfo.Name)
             if ($liveProc.ProcessName -ne $expectedBase) {
                 Write-Host "[警告] PID $pidVal 进程已变更为 $($liveProc.ProcessName)，已中止操作以防误杀。" -ForegroundColor Yellow
+                continue
+            }
+        }
+        if ($procStartTicks.ContainsKey($pidVal)) {
+            $liveTicks = [int64]$liveProc.StartTime.Ticks
+            if ($liveTicks -ne $procStartTicks[$pidVal]) {
+                Write-Host "[警告] PID $pidVal 启动时间戳已变化（发生 PID 复用），已中止操作以防误杀。" -ForegroundColor Yellow
                 continue
             }
         }

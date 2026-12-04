@@ -158,5 +158,23 @@ class ImuPacketCodecTest {
         assertTrue(btOnly!!.isBluetooth)
         assertEquals("AA:BB:CC:DD:EE:FF", btOnly.btAddress)
         assertEquals("LabPC", btOnly.btName)
+
+        val btWithToken = PairingConfig.parseFromQr(
+            "bt://AABBCCDDEEFF?name=LabPC&token=bt_tok_99"
+        )
+        assertNotNull(btWithToken)
+        assertEquals("bt_tok_99", btWithToken!!.token)
+
+        // 对抗性校验：拒绝 http:// 明文协议、userinfo/@ 注入及带换行的 Token
+        assertNull(PairingConfig.parseFromQr("http://192.168.1.10:8764/?token=abc"))
+        assertNull(PairingConfig.parseFromQr("https://192.168.1.1@evil.com:8765/?token=abc"))
+        assertNull(PairingConfig.parseFromQr("""{"ip":"192.168.1.1/path","token":"xyz"}"""))
+        assertFalse(PairingConfig.isValidHost("192.168.1.1:8765"))
+        assertFalse(PairingConfig.isValidToken("bad token\n"))
+        assertTrue(PairingConfig.isValidHost("192.168.137.1"))
+
+        // ImuPacketCodec.packImuBody 公共编码与蓝牙帧头前 31 字节完全一致
+        val sharedBody = ImuPacketCodec.packImuBody(7L, ImuPacketCodec.FLAG_CLUTCH_ACTIVE, 0.25f, -0.5f, 1.25f, 0f, 9.8f, 0f, 0.0083)
+        assertArrayEquals(sharedBody, BtFrameCodec.packImuBody(7L, ImuPacketCodec.FLAG_CLUTCH_ACTIVE, 0.25f, -0.5f, 1.25f, 0f, 9.8f, 0f, 0.0083))
     }
 }

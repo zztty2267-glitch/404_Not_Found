@@ -78,10 +78,14 @@ function Get-ConvientConfig {
         if ($parsed -is [hashtable]) { $cfg = $parsed }
     }
     if (Test-Path -LiteralPath $localPath) {
-        $rawLocal = Get-Content -LiteralPath $localPath -Raw -Encoding UTF8
-        $parsedLocal = $rawLocal | ConvertFrom-Json | ConvertTo-Hashtable
-        if ($parsedLocal -is [hashtable]) {
-            $cfg = Merge-Hashtable -Base $cfg -Override $parsedLocal
+        try {
+            $rawLocal = Get-Content -LiteralPath $localPath -Raw -Encoding UTF8
+            $parsedLocal = $rawLocal | ConvertFrom-Json | ConvertTo-Hashtable
+            if ($parsedLocal -is [hashtable]) {
+                $cfg = Merge-Hashtable -Base $cfg -Override $parsedLocal
+            }
+        } catch {
+            Write-Warning "个人配置读取失败，已回退默认配置 ($localPath): $($_.Exception.Message)"
         }
     }
     return $cfg
@@ -90,30 +94,49 @@ function Get-ConvientConfig {
 function Test-IsHighRiskPath {
     <#
     .SYNOPSIS
-    检查路径是否为驱动器根目录、系统关键目录或本工具仓库自身，防止误配置引发批量破坏。
+    检查路径是否为驱动器根目录、系统关键目录子树、工具仓库自身或重解析点，防止误配置引发批量破坏。
     #>
     param([Parameter(Mandatory = $true)][string]$Path)
 
-    $resolved = try { (Resolve-Path -LiteralPath $Path -ErrorAction Stop).Path } catch { [System.IO.Path]::GetFullPath($Path) }
+    $resolved = try { (Resolve-Path -LiteralPath $Path -ErrorAction Stop).ProviderPath } catch { [System.IO.Path]::GetFullPath($Path) }
     $normalized = $resolved.TrimEnd('\').ToLowerInvariant()
 
-    # 驱动器根目录（如 c: 或 d:）
-    if ($normalized -match '^[a-z]:$') { return $true }
+    # 驱动器根目录（如 c: 或 d:）与 UNC 共享根（\\server\share）
+    if ($normalized -match '^[a-z]:$' -or $normalized -match '^\\\\[^\\]+\\[^\\]+$') { return $true }
 
-    # 常见 Windows 系统核心目录与用户总目录
-    $protected = @(
+    # 若目标本身是重解析点（Symlink/Junction），一律视作高危并阻止穿越
+    if (Test-Path -LiteralPath $resolved) {
+        try {
+            $item = Get-Item -LiteralPath $resolved -Force -ErrorAction Stop
+            if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $true }
+        } catch {}
+    }
+
+    # 用户根目录仅做精确拦截（避免误伤 $env:TEMP）
+    $exactProtected = @(
+        (Split-Path -Parent $env:USERPROFILE),
+        $env:USERPROFILE
+    ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
+        $_.TrimEnd('\').ToLowerInvariant()
+    }
+    if ($exactProtected -contains $normalized) { return $true }
+
+    # 系统核心目录及工具自身目录采用边界感知子树拦截（含其全部子目录）
+    $subtreeProtected = @(
         $env:SystemRoot,
         $env:ProgramFiles,
         ${env:ProgramFiles(x86)},
         $env:ProgramData,
-        (Split-Path -Parent $env:USERPROFILE),
-        $env:USERPROFILE,
         $script:ProjectRoot
     ) | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object {
         $_.TrimEnd('\').ToLowerInvariant()
     }
 
-    if ($protected -contains $normalized) { return $true }
+    foreach ($p in $subtreeProtected) {
+        if ($normalized -eq $p -or $normalized.StartsWith("$p\")) {
+            return $true
+        }
+    }
     return $false
 }
 
@@ -142,7 +165,7 @@ function Move-ToRecycleBin {
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
 
     Add-Type -AssemblyName Microsoft.VisualBasic
-    $fullPath = (Resolve-Path -LiteralPath $Path).Path
+    $fullPath = (Resolve-Path -LiteralPath $Path).ProviderPath
     $uiOption = [Microsoft.VisualBasic.FileIO.UIOption]::OnlyErrorDialogs
     $recycleOption = [Microsoft.VisualBasic.FileIO.RecycleOption]::SendToRecycleBin
 
@@ -193,6 +216,7 @@ function Show-DesktopToast {
         return $true
     } catch {
         if (-not [Environment]::UserInteractive) { return $false }
+        $notify = $null
         try {
             Add-Type -AssemblyName System.Windows.Forms
             Add-Type -AssemblyName System.Drawing
@@ -203,10 +227,14 @@ function Show-DesktopToast {
             $notify.Visible = $true
             $notify.ShowBalloonTip(3000)
             Start-Sleep -Milliseconds 1200
-            $notify.Dispose()
             return $true
         } catch {
             return $false
+        } finally {
+            if ($null -ne $notify) {
+                $notify.Visible = $false
+                $notify.Dispose()
+            }
         }
     }
 }

@@ -366,6 +366,7 @@
                       <span class="row-title">自动分类归档</span>
                     </div>
                     <p class="row-desc" id="downloads-desc">按类型归档，超过 30 天安装包安全移入回收站</p>
+                    <button class="link-btn mono" id="btn-dl-dirs" type="button" title="点击管理要整理的多个下载目录">整理范围: 系统下载 · 添加多目录</button>
                   </div>
                   <div class="row-actions">
                     <button class="btn btn-secondary" id="btn-dl-dry" data-module="downloads" title="仅模拟分拣清单，不移动真实文件">演练</button>
@@ -392,11 +393,11 @@
               </div>
             </article>
 
-            <!-- 端口占用排查 -->
+            <!-- 端口排查与网络分流 -->
             <article class="card" data-stagger="3">
               <div class="card-head">
-                <h2 class="card-title">端口占用排查</h2>
-                <span class="card-subtitle">保护系统核心进程</span>
+                <h2 class="card-title">端口排查与网络分流</h2>
+                <span class="card-subtitle">核心进程保护 · 物理直连</span>
               </div>
 
               <div class="port-toolbar">
@@ -415,6 +416,25 @@
                 </div>
               </div>
               <p class="row-desc port-hint" id="port-hint">输入端口按 Enter 查询详情，终止前将二次确认</p>
+
+              <div class="hairline steam-sep"></div>
+
+              <div class="control-row">
+                <div class="row-info">
+                  <div class="row-title-wrap">
+                    <span class="status-dot" id="steam-dot"></span>
+                    <span class="row-title">Steam 下载直连</span>
+                    <span class="row-state mono" id="steam-state">检测中</span>
+                  </div>
+                  <p class="row-desc" id="steam-desc">开启虚拟网卡时绕过 VPN，走物理宽带下载</p>
+                </div>
+                <div class="row-actions">
+                  <button class="btn btn-secondary btn-sm" id="btn-steam-detail" type="button" title="查看物理/虚拟网卡识别与节点核验">详情</button>
+                  <button class="toggle" id="toggle-steam" data-module="steam" role="switch" aria-checked="false" aria-label="切换 Steam 下载物理直连">
+                    <span class="toggle-thumb"></span>
+                  </button>
+                </div>
+              </div>
             </article>
           </div>
         </section>
@@ -876,6 +896,102 @@
       <div class="modal-actions">
         <button class="btn btn-secondary" id="qr-copy-url" type="button">复制连接信息</button>
         <button class="btn btn-primary" id="qr-close-btn" type="button">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 多下载目录管理弹窗 -->
+  <div class="modal-backdrop" id="dl-dirs-modal-backdrop" aria-hidden="true">
+    <div class="modal-dialog dl-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="dl-dirs-modal-title">
+      <div class="modal-header">
+        <span class="status-dot ok" id="dl-dirs-modal-dot"></span>
+        <h3 class="modal-title" id="dl-dirs-modal-title">管理下载整理目录</h3>
+      </div>
+      <p class="modal-message">启用的多个目录将同步用于「演练 / 整理」以及每日 12:30 定时整理任务（各自目录独立归类，互不混合）。</p>
+
+      <div class="dl-dir-section">
+        <div class="dl-dir-default-row">
+          <div class="dl-dir-info">
+            <div class="dl-dir-title-row">
+              <span class="dl-dir-name">系统默认下载目录</span>
+              <span class="dl-dir-badge mono" id="dl-default-status">已启用</span>
+            </div>
+            <button class="link-btn mono dl-dir-path-btn" id="btn-dl-default-open" type="button" title="点击在资源管理器中打开">正在读取系统路径</button>
+          </div>
+          <button class="toggle" id="toggle-dl-default" role="switch" aria-checked="true" aria-label="是否纳入系统默认下载目录">
+            <span class="toggle-thumb"></span>
+          </button>
+        </div>
+      </div>
+
+      <div class="dl-custom-head">
+        <span class="sub-label">自定义下载目录（浏览器 / IDM / 迅雷 / 微信等）</span>
+        <span class="sub-label mono" id="dl-custom-count">0 个目录</span>
+      </div>
+      <div class="dl-dir-list" id="dl-custom-dirs-list"></div>
+
+      <div class="dl-add-row">
+        <input
+          type="text"
+          id="dl-dir-input"
+          class="text-input mono dl-dir-input"
+          placeholder="输入文件夹路径，或点击「浏览」选择..."
+          autocomplete="off"
+        />
+        <button class="btn btn-secondary btn-sm" id="btn-dl-dir-browse" type="button">浏览</button>
+        <button class="btn btn-primary btn-sm" id="btn-dl-dir-add" type="button">添加</button>
+      </div>
+      <div class="inline-feedback dl-dir-feedback" id="dl-dir-feedback" hidden></div>
+
+      <div class="modal-actions dl-modal-footer">
+        <button class="btn btn-primary" id="dl-dirs-close-btn" type="button">完成</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Steam 下载物理直连 · 绕过虚拟网卡管理弹窗 -->
+  <div class="modal-backdrop" id="steam-direct-modal-backdrop" aria-hidden="true">
+    <div class="modal-dialog steam-modal-dialog" role="dialog" aria-modal="true" aria-labelledby="steam-modal-title">
+      <div class="modal-header">
+        <span class="status-dot" id="steam-modal-dot"></span>
+        <h3 class="modal-title" id="steam-modal-title">Steam 下载物理直连 · 绕过虚拟网卡</h3>
+      </div>
+      <p class="modal-message">仅对 Steam 游戏下载 CDN 节点挂载物理网卡直连路由与 Hosts 映射，不影响商店与社区继续使用代理。</p>
+
+      <div class="steam-net-grid">
+        <div class="steam-net-card">
+          <span class="steam-net-label">物理宽带出口</span>
+          <span class="steam-net-value mono" id="steam-phys-info">正在探测...</span>
+        </div>
+        <div class="steam-net-card">
+          <span class="steam-net-label">虚拟网卡 / Fake-IP</span>
+          <span class="steam-net-value mono" id="steam-virt-info">正在探测...</span>
+        </div>
+      </div>
+
+      <div class="steam-modal-actions">
+        <button class="btn btn-primary btn-sm" id="btn-steam-modal-toggle" data-module="steam" type="button">开启物理直连</button>
+        <button class="btn btn-secondary btn-sm" id="btn-steam-sync" data-module="steam" type="button" title="扫描 Steam 最新 content_log.txt 并补充新增下载服务器">同步最新节点</button>
+        <button class="btn btn-secondary btn-sm" id="btn-steam-verify" data-module="steam" type="button" title="实时测试各 CDN 节点当前实际走向物理还是虚拟网卡">实时核验出口</button>
+      </div>
+
+      <div class="dl-custom-head">
+        <span class="sub-label">核心下载节点路由探测（共 <span class="mono" id="steam-domain-count">0</span> 个节点受保护）</span>
+        <span class="sub-label mono" id="steam-verify-summary">点击「实时核验出口」刷新</span>
+      </div>
+      <div class="steam-verify-list" id="steam-verify-list"></div>
+
+      <p class="steam-tip">建议同时在 Steam 客户端「设置 → 下载」把下载地区选为国内节点，实测可获得满速物理直连；若使用 Clash / Mihomo，也可直接复制下方永久分流规则写入覆写配置。</p>
+
+      <div class="steam-yaml-bar">
+        <button class="btn btn-ghost btn-sm" id="btn-steam-toggle-yaml" type="button">查看 Mihomo 永久直连规则</button>
+        <button class="btn btn-secondary btn-sm" id="btn-steam-copy-yaml" type="button">复制 Mihomo 规则</button>
+      </div>
+      <pre class="modal-detail mono steam-yaml-box" id="steam-yaml-preview" hidden></pre>
+      <div class="inline-feedback dl-dir-feedback" id="steam-modal-feedback" hidden></div>
+
+      <div class="modal-actions dl-modal-footer">
+        <button class="btn btn-primary" id="steam-modal-close" type="button">完成</button>
       </div>
     </div>
   </div>

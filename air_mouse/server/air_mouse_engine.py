@@ -38,6 +38,14 @@ CONFIG_FLOAT_BOUNDS: dict[str, tuple[float, float]] = {
     "beta": (0.0, 2.0),
     "d_cutoff": (0.1, 10.0),
     "deadzone_rad": (0.0, 0.5),
+    "accel_base": (0.1, 5.0),
+    "accel_extra": (0.0, 8.0),
+    "accel_v0": (0.0, 5.0),
+    "accel_v1": (0.1, 20.0),
+    "accel_power": (0.1, 5.0),
+    "bias_still_rad": (0.001, 0.5),
+    "bias_still_ms": (50.0, 5000.0),
+    "bias_ema_alpha": (0.0001, 0.5),
     "click_freeze_ms": (0.0, 500.0),
     "rollback_window_ms": (0.0, 150.0),
     "drag_unlock_deg": (0.5, 20.0),
@@ -488,10 +496,72 @@ def pack_imu_packet(
     return body + tag
 
 
+def unpack_imu_body(
+    body: bytes,
+    *,
+    min_dt: float = 0.0001,
+    max_dt: float = 0.1,
+) -> tuple[int, int, float, float, float, float, float, float, float] | None:
+    """统一解包 31 字节 IMU 数据主体并校验有限性，供 UDP 与蓝牙帧共用。"""
+    if len(body) != IMU_BODY_STRUCT.size:
+        return None
+    seq, flags, gx, gy, gz, grav_x, grav_y, grav_z, dt_100us = IMU_BODY_STRUCT.unpack(body)
+    if not all(math.isfinite(v) for v in (gx, gy, gz, grav_x, grav_y, grav_z)):
+        return None
+    dt_seconds = _clamp(dt_100us / 10000.0, min_dt, max_dt)
+    return (seq, flags, gx, gy, gz, grav_x, grav_y, grav_z, dt_seconds)
+
+
+class ReplayWindow:
+    """支持 uint32 回绕与 64 帧乱序容忍的 UDP 防重放滑动窗口。"""
+
+    def __init__(self, window_size: int = 64) -> None:
+        self.window_size = max(1, min(64, int(window_size)))
+        self.initialized = False
+        self.highest_seq = 0
+        self.bitmap = 0
+        self.last_seen_ts = 0.0
+
+    def accept(self, seq: int, *, now: float | None = None) -> bool:
+        s = int(seq) & 0xFFFFFFFF
+        if not self.initialized:
+            self.initialized = True
+            self.highest_seq = s
+            self.bitmap = 1
+            self.last_seen_ts = time.monotonic() if now is None else float(now)
+            return True
+
+        # 有符号 32 位回绕差值：> 0 表示新于当前最大序号
+        diff = (s - self.highest_seq) & 0xFFFFFFFF
+        if diff == 0:
+            return False
+        if diff < 0x80000000:
+            if diff >= self.window_size:
+                self.bitmap = 1
+            else:
+                self.bitmap = ((self.bitmap << diff) | 1) & ((1 << self.window_size) - 1)
+            self.highest_seq = s
+            self.last_seen_ts = time.monotonic() if now is None else float(now)
+            return True
+
+        # 迟到包：back = highest_seq - s（处于 1..window_size-1 内则查重）
+        back = (self.highest_seq - s) & 0xFFFFFFFF
+        if back >= self.window_size:
+            return False
+        bit = 1 << back
+        if self.bitmap & bit:
+            return False
+        self.bitmap |= bit
+        self.last_seen_ts = time.monotonic() if now is None else float(now)
+        return True
+
+
 def unpack_and_verify_imu_packet(
     raw: bytes,
     session_key: bytes,
-    last_seq: int,
+    last_seq: int = -1,
+    *,
+    replay_window: ReplayWindow | None = None,
 ) -> tuple[int, int, float, float, float, float, float, float, float] | None:
     """解析并校验 39 字节 UDP IMU 帧，失败或重放返回 None。"""
     if len(raw) != IMU_PACKET_STRUCT.size:
@@ -502,11 +572,13 @@ def unpack_and_verify_imu_packet(
     if not hmac.compare_digest(tag, expected):
         return None
 
-    seq, flags, gx, gy, gz, grav_x, grav_y, grav_z, dt_100us = IMU_BODY_STRUCT.unpack(body)
-    if seq <= last_seq:
+    unpacked = unpack_imu_body(body)
+    if unpacked is None:
         return None
-    # 拒绝包含 NaN/Inf 的异常传感器数值
-    vals = (gx, gy, gz, grav_x, grav_y, grav_z)
-    if not all(math.isfinite(v) for v in vals):
+    seq = unpacked[0]
+    if replay_window is not None:
+        if not replay_window.accept(seq):
+            return None
+    elif seq <= last_seq:
         return None
-    return (seq, flags, gx, gy, gz, grav_x, grav_y, grav_z, dt_100us / 10000.0)
+    return unpacked

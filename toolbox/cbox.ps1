@@ -12,13 +12,12 @@ ConvenientBox 统一命令行总控入口 (cbox)。
 .\cbox.ps1 note "/t 整理桌面"
 .\cbox.ps1 test
 #>
-[CmdletBinding()]
 param(
     [Parameter(Position = 0)]
     [string]$Command = "ui",
 
     [Parameter(ValueFromRemainingArguments = $true)]
-    [string[]]$RestArgs
+    [object[]]$RestArgs
 )
 
 Set-StrictMode -Version Latest
@@ -28,6 +27,81 @@ $RootDir = $PSScriptRoot
 $PyDir = Join-Path $RootDir "python"
 $PsDir = Join-Path $RootDir "powershell"
 if ($null -eq $RestArgs) { $RestArgs = @() }
+if (-not $PSBoundParameters.ContainsKey("Command") -and $RestArgs.Count -gt 0 -and ([string]$RestArgs[0] -in @("-h", "--help", "/?"))) {
+    $Command = [string]$RestArgs[0]
+    $RestArgs = if ($RestArgs.Count -gt 1) { @($RestArgs[1..($RestArgs.Count - 1)]) } else { @() }
+}
+
+function Invoke-PsScriptWithForwardedArgs {
+    <#
+    .SYNOPSIS
+    将动态透传的剩余参数数组精准解析为目标脚本的命名参数表与位置参数列表，确保布尔开关与键值参数在 StrictMode 下正确绑定。
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$ScriptPath,
+        [hashtable]$FixedParams = @{},
+        [AllowNull()][object[]]$ForwardArgs = @()
+    )
+    if ($null -eq $FixedParams) { $FixedParams = @{} }
+    $fwd = New-Object System.Collections.Generic.List[object]
+    if ($null -ne $ForwardArgs) {
+        foreach ($argItem in $ForwardArgs) {
+            [void]$fwd.Add($argItem)
+        }
+    }
+    $cmdInfo = Get-Command -Name $ScriptPath -ErrorAction Stop
+    $paramMeta = $cmdInfo.Parameters
+    $namedParams = @{}
+    foreach ($k in $FixedParams.Keys) {
+        $namedParams[$k] = $FixedParams[$k]
+    }
+    $posArgs = New-Object System.Collections.Generic.List[object]
+
+    $idx = 0
+    while ($idx -lt $fwd.Count) {
+        $rawItem = $fwd[$idx]
+        $token = [string]$rawItem
+        if ($token -match '^-([A-Za-z_][A-Za-z0-9_]*)(?::(.*))?$') {
+            $pName = $Matches[1]
+            $hasInlineVal = $Matches.ContainsKey(2) -and $null -ne $Matches[2]
+            $inlineVal = if ($hasInlineVal) { $Matches[2] } else { "" }
+            $matchedKey = $null
+            foreach ($candidateKey in $paramMeta.Keys) {
+                if ($candidateKey -ieq $pName) {
+                    $matchedKey = $candidateKey
+                    break
+                }
+            }
+            if ($matchedKey) {
+                $pType = $paramMeta[$matchedKey].ParameterType
+                if ($pType -eq [switch] -or $pType -eq [System.Management.Automation.SwitchParameter]) {
+                    $namedParams[$matchedKey] = if ($hasInlineVal) { ($inlineVal -match '^(?i:true|1|\$true)$') } else { $true }
+                    $idx++
+                    continue
+                }
+                if ($hasInlineVal) {
+                    $namedParams[$matchedKey] = $inlineVal
+                    $idx++
+                    continue
+                }
+                if (($idx + 1) -lt $fwd.Count) {
+                    $namedParams[$matchedKey] = $fwd[$idx + 1]
+                    $idx += 2
+                    continue
+                }
+            }
+        }
+        $posArgs.Add($rawItem)
+        $idx++
+    }
+
+    if ($posArgs.Count -gt 0) {
+        $posArr = $posArgs.ToArray()
+        & $ScriptPath @namedParams @posArr
+    } else {
+        & $ScriptPath @namedParams
+    }
+}
 
 function Show-CboxHelp {
     Write-Output @"
@@ -46,6 +120,7 @@ ConvenientBox (cbox) 统一命令行工具箱
   proxy [toggle|on|off|status]  一键切换系统代理并刷新 WinINet + DNS
   focus [分钟数|stop]    开启/关闭专注防休眠模式（允许息屏）
   port <端口号> [-Force] 端口占用排查与一键结束进程
+  steam-direct [...]     Steam 下载物理直连分流 (status|enable|disable|sync|verify)
   context-menu install|uninstall  安装/卸载资源管理器右键效率菜单
   ahk                    启动 AutoHotkey v2 桌面热键套件
   air-mouse [action]     调用外部独立空中飞鼠模块 (start|stop|qr|status|run)
@@ -76,14 +151,14 @@ switch ($Command.ToLowerInvariant()) {
     }
 
     "status" {
-        $pyCheck = @"
+        $pyCheck = @'
 import json, sys
-sys.path.insert(0, r'$PyDir')
+sys.path.insert(0, sys.argv[1])
 import toolbox_core
 st = toolbox_core.collect_environment_status()
 print(json.dumps(st.__dict__, ensure_ascii=False))
-"@
-        $rawJson = & python -c $pyCheck
+'@
+        $rawJson = & python -c $pyCheck $PyDir
         $st = $rawJson | ConvertFrom-Json
         $lines = @(
             "",
@@ -102,7 +177,7 @@ print(json.dumps(st.__dict__, ensure_ascii=False))
     }
 
     { $_ -in @("clean-downloads", "dl") } {
-        & (Join-Path $PsDir "organize-downloads.ps1") @RestArgs
+        Invoke-PsScriptWithForwardedArgs -ScriptPath (Join-Path $PsDir "organize-downloads.ps1") -ForwardArgs $RestArgs
     }
 
     { $_ -in @("optimize-shots", "ss") } {
@@ -122,39 +197,49 @@ print(json.dumps(st.__dict__, ensure_ascii=False))
 
     "note" {
         $qcScript = Join-Path $PyDir "quick_capture.py"
-        if ($RestArgs.Count -gt 0 -and -not $RestArgs[0].StartsWith("-")) {
-            & python $qcScript --add ($RestArgs -join " ")
-        } else {
+        if ($RestArgs.Count -eq 0) {
             $pyw = Get-Command pythonw.exe -ErrorAction SilentlyContinue
             if ($pyw) {
                 Start-Process -FilePath $pyw.Source -ArgumentList "`"$qcScript`"" -WorkingDirectory $RootDir | Out-Null
             } else {
-                & python $qcScript @RestArgs
+                & python $qcScript
             }
+        } elseif ([string]$RestArgs[0] -like "-*") {
+            & python $qcScript @RestArgs
+        } else {
+            & python $qcScript --add ($RestArgs -join " ")
         }
     }
 
     "proxy" {
-        $sub = if ($RestArgs.Count -gt 0) { $RestArgs[0] } else { "toggle" }
-        $extra = if ($RestArgs.Count -gt 1) { $RestArgs[1..($RestArgs.Count - 1)] } else { @() }
-        & (Join-Path $PsDir "scene-mode.ps1") -Mode proxy -SubAction $sub @extra
+        $sub = if ($RestArgs.Count -gt 0) { [string]$RestArgs[0] } else { "toggle" }
+        $extra = if ($RestArgs.Count -gt 1) { @($RestArgs[1..($RestArgs.Count - 1)]) } else { @() }
+        Invoke-PsScriptWithForwardedArgs -ScriptPath (Join-Path $PsDir "scene-mode.ps1") -FixedParams @{ Mode = "proxy"; SubAction = $sub } -ForwardArgs $extra
     }
 
     "focus" {
         $sceneScript = Join-Path $PsDir "scene-mode.ps1"
         if ($RestArgs.Count -eq 0) {
             & $sceneScript -Mode focus-toggle
-        } elseif ($RestArgs[0] -eq "stop") {
-            & $sceneScript -Mode focus-stop
-        } elseif ($RestArgs[0] -match '^\d+$') {
-            & $sceneScript -Mode focus-toggle -Minutes ([int]$RestArgs[0])
+        } elseif ([string]$RestArgs[0] -eq "stop") {
+            $tail = if ($RestArgs.Count -gt 1) { @($RestArgs[1..($RestArgs.Count - 1)]) } else { @() }
+            Invoke-PsScriptWithForwardedArgs -ScriptPath $sceneScript -FixedParams @{ Mode = "focus-stop" } -ForwardArgs $tail
+        } elseif ([string]$RestArgs[0] -match '^\d+$') {
+            $mins = [int]$RestArgs[0]
+            $tail = if ($RestArgs.Count -gt 1) { @($RestArgs[1..($RestArgs.Count - 1)]) } else { @() }
+            Invoke-PsScriptWithForwardedArgs -ScriptPath $sceneScript -FixedParams @{ Mode = "focus-stop"; NoToast = $true }
+            Invoke-PsScriptWithForwardedArgs -ScriptPath $sceneScript -FixedParams @{ Mode = "focus-toggle"; Minutes = $mins } -ForwardArgs $tail
         } else {
-            & $sceneScript -Mode focus @RestArgs
+            Invoke-PsScriptWithForwardedArgs -ScriptPath $sceneScript -FixedParams @{ Mode = "focus" } -ForwardArgs $RestArgs
         }
     }
 
     "port" {
-        & (Join-Path $PsDir "portkill.ps1") @RestArgs
+        Invoke-PsScriptWithForwardedArgs -ScriptPath (Join-Path $PsDir "portkill.ps1") -ForwardArgs $RestArgs
+    }
+
+    { $_ -in @("steam-direct", "steam") } {
+        Invoke-PsScriptWithForwardedArgs -ScriptPath (Join-Path $PsDir "steam-direct.ps1") -ForwardArgs $RestArgs
     }
 
     "context-menu" {
@@ -182,27 +267,26 @@ print(json.dumps(st.__dict__, ensure_ascii=False))
     }
 
     { $_ -in @("air-mouse", "airmouse", "mouse") } {
-        $pyResolve = @"
-import json, os, sys
-from pathlib import Path
-sys.path.insert(0, r'$PyDir')
-import common_config
-cfg = common_config.load_config()
-ext = cfg.get('external_modules', {}).get('air_mouse', {})
-enabled = bool(ext.get('enabled', True))
-raw_dir = str(ext.get('dir', '../air_mouse') or '../air_mouse')
-p = Path(os.path.expandvars(raw_dir)).expanduser()
-mod_dir = p if p.is_absolute() else (Path(r'$RootDir') / p).resolve()
-cli_ps1 = mod_dir / 'airmouse.ps1'
-print(json.dumps({'enabled': enabled, 'cli': str(cli_ps1), 'exists': cli_ps1.is_file()}, ensure_ascii=False))
-"@
-        $extInfo = ((& python -c $pyResolve) | Out-String) | ConvertFrom-Json
+        $pyResolve = @'
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import common_config, air_mouse_bridge
+spec = air_mouse_bridge.resolve_module_spec(common_config.load_config())
+cli = str(spec.cli_ps1) if spec.cli_ps1 else ""
+print(json.dumps({
+    "enabled": spec.enabled,
+    "available": spec.available,
+    "cli": cli,
+    "error": spec.error or "",
+}, ensure_ascii=False))
+'@
+        $extInfo = ((& python -c $pyResolve $PyDir) | Out-String) | ConvertFrom-Json
         if (-not $extInfo.enabled) {
             Write-Host "[提示] 外置空中飞鼠插件已在配置中被禁用 (external_modules.air_mouse.enabled = false)。" -ForegroundColor Yellow
             exit 1
         }
-        if (-not $extInfo.exists) {
-            Write-Host "[错误] 未找到外置空中飞鼠入口脚本: $($extInfo.cli)，请检查 external_modules.air_mouse.dir。" -ForegroundColor Red
+        if (-not $extInfo.available) {
+            Write-Host "[错误] $($extInfo.error)" -ForegroundColor Red
             exit 1
         }
         [string[]]$forwardArgs = if ($RestArgs.Count -gt 0) { @($RestArgs) } else { @("status") }
@@ -211,7 +295,7 @@ print(json.dumps({'enabled': enabled, 'cli': str(cli_ps1), 'exists': cli_ps1.is_
     }
 
     "setup" {
-        & (Join-Path $RootDir "setup.ps1") @RestArgs
+        Invoke-PsScriptWithForwardedArgs -ScriptPath (Join-Path $RootDir "setup.ps1") -ForwardArgs $RestArgs
     }
 
     "test" {

@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from common_config import expand_path, load_config
+from common_config import atomic_write_text, expand_path, load_config
 import toolbox_core
 from ui_theme import (
     MONO_FONT_FAMILY,
@@ -166,24 +166,6 @@ def _insert_entry_into_inbox(existing: str, date_header: str, entry: str) -> str
     return "\n".join(new_lines) + "\n"
 
 
-def _atomic_write_text(target_path: Path, text: str) -> None:
-    """先写入临时文件再原子替换目标文件（含 Windows 瞬态占用重试）。"""
-    tmp_path = target_path.with_name(f".{target_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp_path.write_text(text, encoding="utf-8")
-        for attempt in range(5):
-            try:
-                os.replace(tmp_path, target_path)
-                break
-            except PermissionError:
-                if attempt == 4:
-                    raise
-                time.sleep(0.03)
-    finally:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-
-
 def append_note(
     content: str,
     *,
@@ -204,7 +186,7 @@ def append_note(
     date_header = f"## {current_time.strftime('%Y-%m-%d')}"
 
     with _file_lock(target_path):
-        existing = target_path.read_text(encoding="utf-8") if target_path.exists() else ""
+        existing = target_path.read_text(encoding="utf-8-sig") if target_path.exists() else ""
 
         if effective_mode == "daily":
             if not existing.strip():
@@ -215,7 +197,7 @@ def append_note(
         else:
             new_text = _insert_entry_into_inbox(existing, date_header, entry)
 
-        _atomic_write_text(target_path, new_text)
+        atomic_write_text(target_path, new_text)
 
     return target_path
 
@@ -421,7 +403,7 @@ class QuickCaptureWindow(QWidget):
         restored = False
         try:
             if DRAFT_PATH.exists():
-                draft = DRAFT_PATH.read_text(encoding="utf-8").strip()
+                draft = DRAFT_PATH.read_text(encoding="utf-8-sig").strip()
                 if draft:
                     self.text_box.setPlainText(draft)
                     cursor = self.text_box.textCursor()

@@ -45,17 +45,55 @@ object ImuPacketCodec {
         return digest.digest(token.toByteArray(Charsets.UTF_8))
     }
 
+    private val hmacThreadLocal = object : ThreadLocal<Pair<ByteArray, Mac>>() {}
+
     /**
-     * 计算前 8 字节截断 HMAC-SHA256 签名。
+     * 计算前 8 字节截断 HMAC-SHA256 签名（线程内复用已初始化的 Mac 实例，降低 120Hz 分配开销）。
      */
     fun computeTruncatedHmac(body: ByteArray, sessionKey: ByteArray): ByteArray {
-        val mac = Mac.getInstance("HmacSHA256")
-        mac.init(SecretKeySpec(sessionKey, "HmacSHA256"))
+        val cached = hmacThreadLocal.get()
+        val mac = if (cached != null && cached.first.contentEquals(sessionKey)) {
+            cached.second
+        } else {
+            val fresh = Mac.getInstance("HmacSHA256")
+            fresh.init(SecretKeySpec(sessionKey, "HmacSHA256"))
+            hmacThreadLocal.set(sessionKey.copyOf() to fresh)
+            fresh
+        }
         val full = mac.doFinal(body)
         return full.copyOfRange(0, 8)
     }
 
-    private fun finiteOrZero(v: Float): Float = if (v.isFinite()) v else 0f
+    fun finiteOrZero(v: Float): Float = if (v.isFinite()) v else 0f
+
+    /**
+     * 打包 31 字节小端 IMU 数据主体，供 UDP 与蓝牙 RFCOMM 帧编码共用。
+     */
+    fun packImuBody(
+        seq: Long,
+        flags: Int,
+        gx: Float,
+        gy: Float,
+        gz: Float,
+        gravX: Float,
+        gravY: Float,
+        gravZ: Float,
+        dtSeconds: Double,
+    ): ByteArray {
+        val safeDt = if (dtSeconds.isFinite()) dtSeconds else 0.0083
+        val dt100us = (safeDt * 10000.0).roundToInt().coerceIn(1, 65535)
+        val bodyBuf = ByteBuffer.allocate(BODY_SIZE).order(ByteOrder.LITTLE_ENDIAN)
+        bodyBuf.putInt((seq and 0xFFFFFFFFL).toInt())
+        bodyBuf.put((flags and 0xFF).toByte())
+        bodyBuf.putFloat(finiteOrZero(gx))
+        bodyBuf.putFloat(finiteOrZero(gy))
+        bodyBuf.putFloat(finiteOrZero(gz))
+        bodyBuf.putFloat(finiteOrZero(gravX))
+        bodyBuf.putFloat(finiteOrZero(gravY))
+        bodyBuf.putFloat(finiteOrZero(gravZ))
+        bodyBuf.putShort((dt100us and 0xFFFF).toShort())
+        return bodyBuf.array()
+    }
 
     /**
      * 打包 39 字节 UDP IMU 数据帧（对传感器 NaN/Inf 做安全兜底，永不抛异常）。
@@ -72,20 +110,7 @@ object ImuPacketCodec {
         dtSeconds: Double,
         sessionKey: ByteArray,
     ): ByteArray {
-        val safeDt = if (dtSeconds.isFinite()) dtSeconds else 0.0083
-        val dt100us = (safeDt * 10000.0).roundToInt().coerceIn(1, 65535)
-        val bodyBuf = ByteBuffer.allocate(BODY_SIZE).order(ByteOrder.LITTLE_ENDIAN)
-        bodyBuf.putInt((seq and 0xFFFFFFFFL).toInt())
-        bodyBuf.put((flags and 0xFF).toByte())
-        bodyBuf.putFloat(finiteOrZero(gx))
-        bodyBuf.putFloat(finiteOrZero(gy))
-        bodyBuf.putFloat(finiteOrZero(gz))
-        bodyBuf.putFloat(finiteOrZero(gravX))
-        bodyBuf.putFloat(finiteOrZero(gravY))
-        bodyBuf.putFloat(finiteOrZero(gravZ))
-        bodyBuf.putShort((dt100us and 0xFFFF).toShort())
-
-        val body = bodyBuf.array()
+        val body = packImuBody(seq, flags, gx, gy, gz, gravX, gravY, gravZ, dtSeconds)
         val tag = computeTruncatedHmac(body, sessionKey)
 
         val packet = ByteArray(PACKET_SIZE)

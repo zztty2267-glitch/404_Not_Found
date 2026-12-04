@@ -13,7 +13,8 @@ from typing import Any, Iterable
 
 from PIL import Image, ImageFile, ImageOps
 
-from common_config import expand_path, load_config
+from common_config import atomic_write_text, expand_path, load_config
+import toolbox_core
 
 
 # 严格禁止加载截断损坏的图片，避免将未写完的截图压坏后清理原图
@@ -51,42 +52,8 @@ def resolve_screenshots_dir(cfg: dict, override_dir: str | None = None) -> Path:
 
 
 def send_to_recycle_bin(path: Path) -> bool:
-    """在 Windows 上安全将文件移入回收站。"""
-    if os.name != "nt":
-        path.unlink(missing_ok=True)
-        return True
-
-    import ctypes
-    from ctypes import wintypes
-
-    class SHFILEOPSTRUCTW(ctypes.Structure):
-        _fields_ = [
-            ("hwnd", wintypes.HWND),
-            ("wFunc", wintypes.UINT),
-            ("pFrom", wintypes.LPCWSTR),
-            ("pTo", wintypes.LPCWSTR),
-            ("fFlags", wintypes.WORD),
-            ("fAnyOperationsAborted", wintypes.BOOL),
-            ("hNameMappings", wintypes.LPVOID),
-            ("lpszProgressTitle", wintypes.LPCWSTR),
-        ]
-
-    FO_DELETE = 3
-    FOF_SILENT = 0x0004
-    FOF_NOCONFIRMATION = 0x0010
-    FOF_ALLOWUNDO = 0x0040
-
-    # 剥离可能出现的 \\?\ 前缀以确保 SHFileOperationW 兼容性
-    resolved = str(path.resolve())
-    if resolved.startswith("\\\\?\\"):
-        resolved = resolved[4:]
-
-    op = SHFILEOPSTRUCTW()
-    op.wFunc = FO_DELETE
-    op.pFrom = resolved + "\0\0"
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT
-    res = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
-    return res == 0 and not bool(op.fAnyOperationsAborted)
+    """在 Windows 上安全将文件移入回收站（委托 toolbox_core.send_to_recycle_bin）。"""
+    return toolbox_core.send_to_recycle_bin(path)
 
 
 def _file_fingerprint(path: Path) -> list[int]:
@@ -101,7 +68,7 @@ def load_state(target_dir: Path) -> dict[str, list[int]]:
     if not state_file.exists():
         return {}
     try:
-        data: Any = json.loads(state_file.read_text(encoding="utf-8"))
+        data: Any = json.loads(state_file.read_text(encoding="utf-8-sig"))
         entries = data.get("entries", {})
         if isinstance(entries, dict):
             return {
@@ -124,16 +91,8 @@ def save_state(target_dir: Path, entries: dict[str, list[int]]) -> None:
     pruned = {k: v for k, v in sorted(entries.items()) if k in existing_names}
 
     state_file = target_dir / STATE_FILENAME
-    tmp_file = target_dir / f".{STATE_FILENAME}.{os.getpid()}.tmp"
     payload = {"entries": pruned}
-    try:
-        tmp_file.write_text(
-            json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        os.replace(tmp_file, state_file)
-    finally:
-        if tmp_file.exists():
-            tmp_file.unlink(missing_ok=True)
+    atomic_write_text(state_file, json.dumps(payload, ensure_ascii=False, indent=2))
 
 
 def _unique_path(folder: Path, stem: str, ext: str) -> Path:

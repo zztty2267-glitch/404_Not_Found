@@ -32,13 +32,24 @@ if ($cleanPath -match '^[A-Za-z]:$') {
     $cleanPath = "$cleanPath\"
 }
 if (-not (Test-Path -LiteralPath $cleanPath)) {
+    if ($Force -or $DryRun -or -not [Environment]::UserInteractive) {
+        throw "目标路径不存在：$cleanPath"
+    }
     [System.Windows.Forms.MessageBox]::Show("目标路径不存在：`n$cleanPath", "ConvenientBox", "OK", "Error") | Out-Null
     exit 1
 }
 
 function Set-ClipboardUtf8 {
     param([string]$Text)
-    [System.Windows.Forms.Clipboard]::SetText($Text)
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        try {
+            [System.Windows.Forms.Clipboard]::SetText($Text)
+            return
+        } catch {
+            if ($attempt -ge 4) { throw }
+            Start-Sleep -Milliseconds 60
+        }
+    }
 }
 
 function Get-EmptyDirectoriesBottomUp {
@@ -90,12 +101,12 @@ function Get-EmptyDirectoriesBottomUp {
             [void]$removedSet.Add($dir.FullName)
         }
     }
-    return $emptyDirs
+    return $emptyDirs.ToArray()
 }
 
 switch ($Action) {
     "CopySlashPath" {
-        $resolved = (Resolve-Path -LiteralPath $cleanPath).Path
+        $resolved = (Resolve-Path -LiteralPath $cleanPath).ProviderPath
         $slashPath = $resolved -replace "\\", "/"
         if (-not $DryRun) {
             Set-ClipboardUtf8 -Text $slashPath
@@ -108,6 +119,9 @@ switch ($Action) {
 
     "Sha256" {
         if (-not (Test-Path -LiteralPath $cleanPath -PathType Leaf)) {
+            if ($Force -or $DryRun -or -not [Environment]::UserInteractive) {
+                throw "仅支持对单个文件计算 SHA-256：$cleanPath"
+            }
             [System.Windows.Forms.MessageBox]::Show("仅支持对单个文件计算 SHA-256。", "ConvenientBox", "OK", "Warning") | Out-Null
             exit 1
         }
@@ -128,18 +142,21 @@ switch ($Action) {
 
     "CleanEmptyDirs" {
         if (-not (Test-Path -LiteralPath $cleanPath -PathType Container)) {
+            if ($Force -or $DryRun -or -not [Environment]::UserInteractive) {
+                throw "请选择一个文件夹进行清理：$cleanPath"
+            }
             [System.Windows.Forms.MessageBox]::Show("请选择一个文件夹进行清理。", "ConvenientBox", "OK", "Warning") | Out-Null
             exit 1
         }
         if (Test-IsHighRiskPath -Path $cleanPath) {
-            if ($Force -or $DryRun) {
+            if ($Force -or $DryRun -or -not [Environment]::UserInteractive) {
                 throw "安全护栏拦截：禁止清理高危系统或根目录 ($cleanPath)"
             }
             [System.Windows.Forms.MessageBox]::Show("出于安全考虑，禁止对系统核心目录、根目录或工具自身目录执行清理。", "ConvenientBox · 安全拦截", "OK", "Warning") | Out-Null
             exit 1
         }
 
-        $emptyList = Get-EmptyDirectoriesBottomUp -RootPath $cleanPath
+        [string[]]$emptyList = @(Get-EmptyDirectoriesBottomUp -RootPath $cleanPath)
         if ($emptyList.Count -eq 0) {
             if ($Force -or $DryRun) {
                 Write-Output ""

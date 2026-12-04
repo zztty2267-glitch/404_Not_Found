@@ -81,12 +81,15 @@ class TactileWheelStripView @JvmOverloads constructor(
     private var activeBorderShader: LinearGradient? = null
     private var choreographerPosted = false
 
+    @Volatile
+    private var animatorEnabled = true
+
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             choreographerPosted = false
             if (!isAttachedToWindow) return
 
-            val animDisabled = !TactileFeedbackHelper.isAnimatorEnabled(context)
+            val animDisabled = !animatorEnabled
             val targetAlpha = if (engaged) 1f else 0f
             if (animDisabled) {
                 engageAlpha = targetAlpha
@@ -119,11 +122,22 @@ class TactileWheelStripView @JvmOverloads constructor(
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_YES
     }
 
+    fun resumeVisuals() {
+        animatorEnabled = TactileFeedbackHelper.isAnimatorEnabled(context)
+        if (!animatorEnabled) {
+            engageAlpha = if (engaged) 1f else 0f
+            coastVelocityPx = 0f
+        } else if (abs((if (engaged) 1f else 0f) - engageAlpha) > 0.01f || (!engaged && abs(coastVelocityPx) > 0.25f)) {
+            scheduleNextFrame()
+        }
+        invalidate()
+    }
+
     fun setEngaged(isEngaged: Boolean, pointerY: Float = height * 0.5f) {
         val wasEngaged = engaged
         engaged = isEngaged
         touchY = if (pointerY.isFinite()) pointerY else height * 0.5f
-        val animEnabled = TactileFeedbackHelper.isAnimatorEnabled(context)
+        val animEnabled = animatorEnabled
         if (isEngaged) {
             coastVelocityPx = 0f
             if (!wasEngaged) lastStepDy = 0f
@@ -170,6 +184,11 @@ class TactileWheelStripView @JvmOverloads constructor(
             choreographerPosted = true
             Choreographer.getInstance().postFrameCallback(frameCallback)
         }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        animatorEnabled = TactileFeedbackHelper.isAnimatorEnabled(context)
     }
 
     override fun onDetachedFromWindow() {

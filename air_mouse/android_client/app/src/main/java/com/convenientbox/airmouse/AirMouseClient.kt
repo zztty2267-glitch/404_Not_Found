@@ -3,11 +3,13 @@ package com.convenientbox.airmouse
 import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import okhttp3.ConnectionSpec
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okhttp3.internal.tls.OkHostnameVerifier
 import org.json.JSONObject
 import java.io.IOException
 import java.net.DatagramPacket
@@ -17,6 +19,7 @@ import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -63,8 +66,11 @@ class AirMouseClient(
     private val scheduler = Executors.newSingleThreadScheduledExecutor()
     private val connectionEpoch = AtomicLong(0L)
     private val manualDisconnect = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
     private val pendingImu = AtomicReference<PendingImu?>(null)
     private val udpDrainScheduled = AtomicBoolean(false)
+    private val clientLock = Any()
+    private val reconnectLock = Any()
 
     // 仅在 udpExecutor 单线程内读写，保证发送序列号严格单调递增不乱序
     private var udpSeqCounter = 0L
@@ -98,26 +104,50 @@ class AirMouseClient(
     private var reconnectAttempt = 0
     private var reconnectTask: ScheduledFuture<*>? = null
 
+    private fun safeExecuteUdp(task: () -> Unit) {
+        if (released.get() || udpExecutor.isShutdown) return
+        try {
+            udpExecutor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            udpDrainScheduled.set(false)
+        }
+    }
+
+    private fun safeScheduleReconnect(delayMs: Long, task: () -> Unit): ScheduledFuture<*>? {
+        if (released.get() || scheduler.isShutdown) return null
+        return try {
+            scheduler.schedule(task, delayMs, TimeUnit.MILLISECONDS)
+        } catch (_: RejectedExecutionException) {
+            null
+        }
+    }
+
     private val btTransport = BluetoothAirMouseTransport(
         appContext,
         object : BluetoothAirMouseTransport.Callbacks {
-            override fun onStateChanged(connected: Boolean, message: String) {
+            override fun onStateChanged(connected: Boolean, connecting: Boolean, message: String) {
+                if (released.get()) return
                 val cfg = currentConfig
                 if (cfg?.isBluetooth != true) return
                 isConnected = connected
-                isConnecting = !connected && message.contains("正在")
+                isConnecting = connecting
                 notifyState(connected, message)
             }
 
             override fun onError(message: String) {
+                if (released.get()) return
                 val cfg = currentConfig
                 if (cfg?.isBluetooth != true) return
+                manualDisconnect.set(true)
                 isConnecting = false
                 isConnected = false
-                mainHandler.post { listener.onAuthError(message) }
+                mainHandler.post {
+                    if (!released.get()) listener.onAuthError(message)
+                }
             }
 
             override fun onConfigJson(jsonText: String) {
+                if (released.get()) return
                 val cfg = currentConfig
                 if (cfg?.isBluetooth != true) return
                 handleServerTextMessage(jsonText)
@@ -126,10 +156,14 @@ class AirMouseClient(
     )
 
     fun connect(config: PairingConfig) {
+        if (released.get()) return
         val epoch = connectionEpoch.incrementAndGet()
         manualDisconnect.set(false)
-        reconnectAttempt = 0
-        reconnectTask?.cancel(false)
+        synchronized(reconnectLock) {
+            reconnectAttempt = 0
+            reconnectTask?.cancel(false)
+            reconnectTask = null
+        }
         currentConfig = config
         pendingImu.set(null)
 
@@ -138,11 +172,24 @@ class AirMouseClient(
             isConnected = false
             sessionKey = ByteArray(0)
             closeSocketsOnly()
-            btTransport.connect(config.btAddress, config.btName)
+            btTransport.connect(config.btAddress, config.btName, config.token)
             return
         }
 
-        btTransport.disconnect()
+        btTransport.disconnect(notifyState = false)
+        if (!PairingConfig.isValidHost(config.ip) || !PairingConfig.isValidToken(config.token)) {
+            isConnecting = false
+            isConnected = false
+            manualDisconnect.set(true)
+            closeSocketsOnly()
+            mainHandler.post {
+                if (!released.get()) {
+                    listener.onAuthError("服务器地址或配对令牌格式无效，请重新扫码")
+                }
+            }
+            return
+        }
+
         val pinHex = config.normalizedCertPin
         if (pinHex.isEmpty()) {
             isConnecting = false
@@ -150,7 +197,9 @@ class AirMouseClient(
             manualDisconnect.set(true)
             closeSocketsOnly()
             mainHandler.post {
-                listener.onAuthError("缺少 TLS 证书指纹（拒绝不安全明文连接），请重新扫码或补全指纹")
+                if (!released.get()) {
+                    listener.onAuthError("缺少 TLS 证书指纹（拒绝不安全明文连接），请重新扫码或补全指纹")
+                }
             }
             return
         }
@@ -160,9 +209,9 @@ class AirMouseClient(
         sessionKey = ImuPacketCodec.deriveSessionKey(config.token)
         closeSocketsOnly()
 
-        udpExecutor.execute {
-            if (epoch != connectionEpoch.get()) return@execute
-            recreateUdpSocket(config.ip)
+        safeExecuteUdp {
+            if (epoch != connectionEpoch.get()) return@safeExecuteUdp
+            recreateUdpSocket(config.ip, resetSeq = true)
         }
         openWebSocket(config, pinHex, epoch)
     }
@@ -171,29 +220,36 @@ class AirMouseClient(
      * 仅在未主动断开且当前既未连接也未正在握手中时恢复连接（供 onResume 幂等调用）。
      */
     fun reconnectIfNeeded(config: PairingConfig) {
-        if (manualDisconnect.get() || isConnected || isConnecting) return
+        if (released.get() || manualDisconnect.get() || isConnected || isConnecting) return
         if (config.isBluetooth) {
             currentConfig = config
-            btTransport.reconnectIfNeeded(config.btAddress, config.btName)
+            btTransport.reconnectIfNeeded(config.btAddress, config.btName, config.token)
             return
         }
         connect(config)
     }
 
-    fun disconnect() {
+    fun disconnect(notifyUi: Boolean = true) {
         connectionEpoch.incrementAndGet()
         manualDisconnect.set(true)
         isConnecting = false
-        reconnectTask?.cancel(false)
+        synchronized(reconnectLock) {
+            reconnectTask?.cancel(false)
+            reconnectTask = null
+        }
         pendingImu.set(null)
-        btTransport.disconnect()
+        btTransport.disconnect(notifyState = false)
         closeSocketsOnly()
         isConnected = false
-        notifyState(false, "未连接")
+        if (notifyUi && !released.get()) {
+            notifyState(false, "未连接")
+        }
     }
 
     fun release() {
-        disconnect()
+        released.set(true)
+        disconnect(notifyUi = false)
+        mainHandler.removeCallbacksAndMessages(null)
         btTransport.release()
         udpExecutor.shutdownNow()
         scheduler.shutdownNow()
@@ -201,9 +257,12 @@ class AirMouseClient(
     }
 
     private fun releasePinnedClient() {
-        val old = pinnedHttpClient
-        pinnedHttpClient = null
-        pinnedClientKey = ""
+        val old: OkHttpClient?
+        synchronized(clientLock) {
+            old = pinnedHttpClient
+            pinnedHttpClient = null
+            pinnedClientKey = ""
+        }
         if (old != null) {
             try {
                 old.dispatcher.executorService.shutdown()
@@ -214,10 +273,12 @@ class AirMouseClient(
     }
 
     private fun hexToBytes(hex: String): ByteArray {
+        require(hex.length == 64 && hex.length % 2 == 0) { "SHA-256 指纹长度无效" }
         val out = ByteArray(hex.length / 2)
         for (i in out.indices) {
             val hi = Character.digit(hex[i * 2], 16)
             val lo = Character.digit(hex[i * 2 + 1], 16)
+            require(hi >= 0 && lo >= 0) { "SHA-256 指纹包含非法十六进制字符" }
             out[i] = ((hi shl 4) or lo).toByte()
         }
         return out
@@ -225,15 +286,19 @@ class AirMouseClient(
 
     private fun buildPinnedOkHttpClient(expectedSha256Hex: String, expectedHost: String): OkHttpClient {
         val key = "$expectedHost|$expectedSha256Hex"
-        pinnedHttpClient?.let { existing ->
-            if (pinnedClientKey == key) return existing
+        synchronized(clientLock) {
+            pinnedHttpClient?.let { existing ->
+                if (pinnedClientKey == key) return existing
+            }
         }
         releasePinnedClient()
 
         val expectedDigest = hexToBytes(expectedSha256Hex)
         val sha256 = MessageDigest.getInstance("SHA-256")
         val trustManager = object : X509TrustManager {
-            override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) = Unit
+            override fun checkClientTrusted(chain: Array<out X509Certificate>, authType: String) {
+                throw CertificateException("客户端模式不校验证书客户端链")
+            }
 
             override fun checkServerTrusted(chain: Array<out X509Certificate>, authType: String) {
                 if (chain.isEmpty()) {
@@ -254,22 +319,29 @@ class AirMouseClient(
 
         val sslContext = SSLContext.getInstance("TLS")
         sslContext.init(null, arrayOf<TrustManager>(trustManager), null)
-        val hostVerifier = HostnameVerifier { hostname, _ ->
-            hostname.equals(expectedHost, ignoreCase = true)
+        val hostVerifier = HostnameVerifier { hostname, session ->
+            val rawExpected = expectedHost.removePrefix("[").removeSuffix("]")
+            (hostname.equals(expectedHost, ignoreCase = true) || hostname.equals(rawExpected, ignoreCase = true)) &&
+                OkHostnameVerifier.verify(rawExpected, session)
         }
 
-        val client = OkHttpClient.Builder()
+        val built = OkHttpClient.Builder()
             .pingInterval(15, TimeUnit.SECONDS)
             .connectTimeout(4, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .connectionSpecs(listOf(ConnectionSpec.RESTRICTED_TLS, ConnectionSpec.MODERN_TLS))
             .sslSocketFactory(sslContext.socketFactory, trustManager)
             .hostnameVerifier(hostVerifier)
             .build()
-        pinnedHttpClient = client
-        pinnedClientKey = key
-        return client
+        synchronized(clientLock) {
+            pinnedHttpClient = built
+            pinnedClientKey = key
+        }
+        return built
     }
 
-    private fun recreateUdpSocket(ip: String) {
+    private fun recreateUdpSocket(ip: String, resetSeq: Boolean = false) {
         try {
             udpSocket?.close()
         } catch (_: Exception) {
@@ -278,7 +350,9 @@ class AirMouseClient(
         try {
             udpAddress = InetAddress.getByName(ip)
             udpSocket = DatagramSocket()
-            udpSeqCounter = 0L
+            if (resetSeq) {
+                udpSeqCounter = 0L
+            }
         } catch (_: Exception) {
             udpAddress = null
             udpSocket = null
@@ -286,7 +360,7 @@ class AirMouseClient(
     }
 
     private fun openWebSocket(config: PairingConfig, pinHex: String, epoch: Long) {
-        if (manualDisconnect.get() || epoch != connectionEpoch.get()) return
+        if (released.get() || manualDisconnect.get() || epoch != connectionEpoch.get()) return
         isConnecting = true
         notifyState(false, "正在加密连接 ${config.ip}...")
 
@@ -296,41 +370,56 @@ class AirMouseClient(
             isConnecting = false
             isConnected = false
             manualDisconnect.set(true)
-            mainHandler.post { listener.onAuthError("TLS 安全上下文初始化失败: ${exc.message}") }
+            mainHandler.post {
+                if (!released.get()) listener.onAuthError("TLS 安全上下文初始化失败: ${exc.message}")
+            }
             return
         }
 
         // 强制 wss:// 加密通道，并通过 Authorization Bearer 请求头鉴权（绝不在 URL 暴露 Token）
-        val url = "wss://${config.ip}:${config.httpsPort}/ws"
-        val request = Request.Builder()
-            .url(url)
-            .addHeader("Authorization", "Bearer ${config.token}")
-            .build()
+        val request = try {
+            val url = "wss://${config.ip}:${config.httpsPort}/ws"
+            Request.Builder()
+                .url(url)
+                .addHeader("Authorization", "Bearer ${config.token}")
+                .build()
+        } catch (exc: IllegalArgumentException) {
+            isConnecting = false
+            isConnected = false
+            manualDisconnect.set(true)
+            mainHandler.post {
+                if (!released.get()) listener.onAuthError("连接地址或安全令牌包含非法字符: ${exc.message}")
+            }
+            return
+        }
 
-        lateinit var newSocket: WebSocket
-        newSocket = client.newWebSocket(request, object : WebSocketListener() {
-            private fun isStale(): Boolean {
-                return epoch != connectionEpoch.get() || webSocket !== newSocket
+        client.newWebSocket(request, object : WebSocketListener() {
+            private fun isEpochExpired(ws: WebSocket): Boolean {
+                val activeWs = webSocket
+                return released.get() || epoch != connectionEpoch.get() || (activeWs != null && activeWs !== ws)
             }
 
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                if (isStale()) {
+                if (released.get() || manualDisconnect.get() || epoch != connectionEpoch.get()) {
                     webSocket.close(1000, "stale")
                     return
                 }
+                this@AirMouseClient.webSocket = webSocket
                 isConnecting = false
                 isConnected = true
-                reconnectAttempt = 0
-                udpExecutor.execute {
+                synchronized(reconnectLock) {
+                    reconnectAttempt = 0
+                }
+                safeExecuteUdp {
                     if (epoch == connectionEpoch.get()) {
-                        recreateUdpSocket(config.ip)
+                        recreateUdpSocket(config.ip, resetSeq = false)
                     }
                 }
                 notifyState(true, "已加密连接 ${config.ip}")
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                if (isStale()) return
+                if (isEpochExpired(webSocket)) return
                 handleServerTextMessage(text)
             }
 
@@ -339,34 +428,45 @@ class AirMouseClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                if (isStale()) return
+                if (isEpochExpired(webSocket)) return
+                if (this@AirMouseClient.webSocket === webSocket) {
+                    this@AirMouseClient.webSocket = null
+                }
                 isConnecting = false
                 isConnected = false
-                if (!manualDisconnect.get()) {
+                if (!manualDisconnect.get() && !released.get()) {
                     scheduleReconnect(epoch)
                 }
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                if (isStale()) return
+                if (isEpochExpired(webSocket)) return
+                if (this@AirMouseClient.webSocket === webSocket) {
+                    this@AirMouseClient.webSocket = null
+                }
                 isConnecting = false
                 isConnected = false
                 if (response?.code == 403 || response?.code == 426) {
                     manualDisconnect.set(true)
-                    mainHandler.post { listener.onAuthError("认证或安全协议校验失败，请重新扫码") }
+                    mainHandler.post {
+                        if (!released.get()) listener.onAuthError("认证或安全协议校验失败，请重新扫码")
+                    }
                     return
                 }
                 if (t is CertificateException || t.cause is CertificateException) {
                     manualDisconnect.set(true)
-                    mainHandler.post { listener.onAuthError("证书指纹核验失败（PC 已重启重签证书或存在劫持），请重新扫码") }
+                    mainHandler.post {
+                        if (!released.get()) {
+                            listener.onAuthError("证书指纹核验失败（PC 已重启重签证书或存在劫持），请重新扫码")
+                        }
+                    }
                     return
                 }
-                if (!manualDisconnect.get()) {
+                if (!manualDisconnect.get() && !released.get()) {
                     scheduleReconnect(epoch)
                 }
             }
         })
-        webSocket = newSocket
     }
 
     private fun handleServerTextMessage(text: String) {
@@ -387,20 +487,21 @@ class AirMouseClient(
     }
 
     private fun scheduleReconnect(epoch: Long) {
+        if (released.get() || manualDisconnect.get()) return
         val cfg = currentConfig ?: return
         if (cfg.isBluetooth || epoch != connectionEpoch.get()) return
         val pinHex = cfg.normalizedCertPin
         if (pinHex.isEmpty()) return
 
-        val delayMs = min(5000.0, 600.0 * 1.5.pow(reconnectAttempt.toDouble())).toLong()
-        reconnectAttempt += 1
-        notifyState(false, "已断开，${delayMs / 1000.0}s 后重连...")
-        reconnectTask?.cancel(false)
-        reconnectTask = scheduler.schedule(
-            { openWebSocket(cfg, pinHex, epoch) },
-            delayMs,
-            TimeUnit.MILLISECONDS,
-        )
+        synchronized(reconnectLock) {
+            val delayMs = min(5000.0, 600.0 * 1.5.pow(reconnectAttempt.toDouble())).toLong()
+            reconnectAttempt += 1
+            notifyState(false, "已断开，${delayMs / 1000.0}s 后重连...")
+            reconnectTask?.cancel(false)
+            reconnectTask = safeScheduleReconnect(delayMs) {
+                openWebSocket(cfg, pinHex, epoch)
+            }
+        }
     }
 
     private fun closeSocketsOnly() {
@@ -410,7 +511,7 @@ class AirMouseClient(
             oldWs?.close(1000, "client reset")
         } catch (_: Exception) {
         }
-        udpExecutor.execute {
+        safeExecuteUdp {
             try {
                 udpSocket?.close()
             } catch (_: Exception) {
@@ -420,7 +521,10 @@ class AirMouseClient(
     }
 
     private fun notifyState(connected: Boolean, msg: String) {
-        mainHandler.post { listener.onConnectionStateChanged(connected, msg) }
+        if (released.get()) return
+        mainHandler.post {
+            if (!released.get()) listener.onConnectionStateChanged(connected, msg)
+        }
     }
 
     private fun sendJson(payload: JSONObject) {
@@ -471,18 +575,23 @@ class AirMouseClient(
             )
         )
         if (udpDrainScheduled.compareAndSet(false, true)) {
-            udpExecutor.execute { drainPendingUdp(cfg.ip, cfg.udpPort, key) }
+            val epoch = connectionEpoch.get()
+            safeExecuteUdp { drainPendingUdp(epoch) }
         }
     }
 
-    private fun drainPendingUdp(ip: String, udpPort: Int, key: ByteArray) {
+    private fun drainPendingUdp(epoch: Long) {
         try {
-            while (true) {
+            while (!released.get() && isConnected && !manualDisconnect.get() && epoch == connectionEpoch.get()) {
                 val item = pendingImu.getAndSet(null) ?: break
+                val cfg = currentConfig ?: break
+                val key = sessionKey
+                if (cfg.isBluetooth || key.isEmpty()) break
+
                 var sock = udpSocket
                 var addr = udpAddress
                 if (sock == null || sock.isClosed || addr == null) {
-                    recreateUdpSocket(ip)
+                    recreateUdpSocket(cfg.ip, resetSeq = false)
                     sock = udpSocket
                     addr = udpAddress
                 }
@@ -502,22 +611,26 @@ class AirMouseClient(
                     sessionKey = key,
                 )
                 try {
-                    sock.send(DatagramPacket(pkt, pkt.size, addr, udpPort))
+                    sock.send(DatagramPacket(pkt, pkt.size, addr, cfg.udpPort))
                 } catch (_: IOException) {
-                    // 切网或底层网络切换导致旧套接字失效时，立即自愈重建
-                    recreateUdpSocket(ip)
+                    // 切网或底层网络切换导致旧套接字失效时，自愈重建且保持序列号单调递增
+                    recreateUdpSocket(cfg.ip, resetSeq = false)
                 }
             }
         } catch (_: Exception) {
         } finally {
             udpDrainScheduled.set(false)
-            if (pendingImu.get() != null && udpDrainScheduled.compareAndSet(false, true)) {
-                udpExecutor.execute { drainPendingUdp(ip, udpPort, key) }
+            if (!released.get() && isConnected && !manualDisconnect.get() &&
+                epoch == connectionEpoch.get() && pendingImu.get() != null &&
+                udpDrainScheduled.compareAndSet(false, true)
+            ) {
+                safeExecuteUdp { drainPendingUdp(epoch) }
             }
         }
     }
 
     fun sendTouchMove(dx: Float, dy: Float) {
+        if (!dx.isFinite() || !dy.isFinite()) return
         sendJson(
             JSONObject()
                 .put("type", "touch_move")
@@ -546,10 +659,11 @@ class AirMouseClient(
 
     fun sendText(text: String) {
         if (text.isEmpty()) return
+        val safeText = if (text.length > 4096) text.substring(0, 4096) else text
         sendJson(
             JSONObject()
                 .put("type", "text")
-                .put("text", text)
+                .put("text", safeText)
         )
     }
 

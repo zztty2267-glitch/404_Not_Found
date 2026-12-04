@@ -5,11 +5,14 @@
   const STORAGE_KEY_TOKEN = "cbox_airmouse_token";
   const STORAGE_KEY_PREFS = "cbox_airmouse_prefs";
   const repeatCancelFns = [];
+  const pointerResetFns = [];
 
   const state = {
     token: "",
     ws: null,
     connected: false,
+    wssRequired: false,
+    lastPongTs: 0,
     reconnectTimer: null,
     reconnectAttempts: 0,
     gyroEnabled: false,
@@ -66,6 +69,9 @@
         localStorage.setItem(STORAGE_KEY_TOKEN, fromQuery);
         sessionStorage.setItem(STORAGE_KEY_TOKEN, fromQuery);
       } catch (_) {}
+      try {
+        window.history.replaceState(null, "", window.location.pathname + window.location.hash);
+      } catch (_) {}
       return fromQuery;
     }
     try {
@@ -104,6 +110,7 @@
 
   function releaseHeldControls() {
     repeatCancelFns.forEach((fn) => fn());
+    pointerResetFns.forEach((fn) => fn());
     let changed = false;
     if (state.leftPressed) {
       state.leftPressed = false;
@@ -144,6 +151,9 @@
       const resp = await fetch("/health");
       if (!resp.ok) return;
       const data = await resp.json();
+      if (data && data.wss_required && window.location.protocol !== "https:") {
+        state.wssRequired = true;
+      }
       if (data && data.https_port && data.tls_enabled) {
         const host = window.location.hostname;
         const tok = encodeURIComponent(state.token);
@@ -162,6 +172,10 @@
       setStatus("err", "请重新扫码配对");
       return;
     }
+    if (!window.isSecureContext && state.wssRequired) {
+      setStatus("warn", "请切至 HTTPS 加密控制页");
+      return;
+    }
     if (state.ws && (state.ws.readyState === WebSocket.OPEN || state.ws.readyState === WebSocket.CONNECTING)) {
       return;
     }
@@ -173,13 +187,20 @@
 
     ws.onopen = () => {
       state.connected = true;
+      state.lastPongTs = performance.now();
       state.reconnectAttempts = 0;
       syncPrefsToServer();
       setStatus("ok", state.gyroEnabled ? "已连接 · 飞鼠" : "已连接 · 触控");
     };
 
-    ws.onmessage = () => {
-      // 由手机端本地存储主导配置，连接建立时已向服务端同步
+    ws.onmessage = (ev) => {
+      state.lastPongTs = performance.now();
+      try {
+        const parsed = JSON.parse(ev.data);
+        if (parsed && parsed.type === "pong") {
+          state.lastPongTs = performance.now();
+        }
+      } catch (_) {}
     };
 
     ws.onclose = (ev) => {
@@ -203,7 +224,7 @@
 
   function refreshPadVisual() {
     const pad = $("touch-pad");
-    const active = state.gyroEnabled && (state.clutchPressed || state.freeMode || state.leftPressed);
+    const active = state.gyroEnabled && (state.clutchPressed || state.freeMode || state.leftPressed || state.rightPressed);
     pad.classList.toggle("is-live", active);
     if (!state.gyroEnabled) {
       $("pad-hint-main").textContent = "触控板滑动区（点击顶部开启陀螺仪）";
@@ -233,7 +254,7 @@
       state.lastGrav = [grav.x, grav.y, grav.z];
     }
 
-    const active = state.clutchPressed || state.freeMode || state.leftPressed;
+    const active = state.clutchPressed || state.freeMode || state.leftPressed || state.rightPressed;
     const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent);
     if (!active) {
       if (state.wasEmitting) {
@@ -303,7 +324,25 @@
   async function toggleGyro() {
     if (state.gyroEnabled) {
       state.gyroEnabled = false;
-      state.wasEmitting = false;
+      state.accumGx = 0;
+      state.accumGy = 0;
+      state.accumGz = 0;
+      state.accumCount = 0;
+      if (state.wasEmitting) {
+        state.wasEmitting = false;
+        sendWs({
+          type: "imu",
+          gx: 0,
+          gy: 0,
+          gz: 0,
+          grav_x: state.lastGrav[0],
+          grav_y: state.lastGrav[1],
+          grav_z: state.lastGrav[2],
+          dt: 0.016,
+          clutch: false,
+          ios: /iPad|iPhone|iPod/.test(navigator.userAgent),
+        });
+      }
       window.removeEventListener("devicemotion", handleDeviceMotion);
       $("btn-gyro").textContent = "开启陀螺仪";
       $("btn-gyro").classList.add("primary");
@@ -350,6 +389,15 @@
     let startTime = 0;
     let movedDist = 0;
     let lastTapTime = 0;
+    let pendingClickTimer = null;
+
+    pointerResetFns.push(() => {
+      activePointerId = null;
+      if (pendingClickTimer !== null) {
+        clearTimeout(pendingClickTimer);
+        pendingClickTimer = null;
+      }
+    });
 
     pad.addEventListener("pointerdown", (ev) => {
       if (activePointerId !== null) return;
@@ -385,12 +433,19 @@
       const now = performance.now();
       if (duration < 220 && movedDist < 10) {
         if (now - lastTapTime < 280) {
+          if (pendingClickTimer !== null) {
+            clearTimeout(pendingClickTimer);
+            pendingClickTimer = null;
+          }
           sendWs({ type: "recenter" });
           lastTapTime = 0;
         } else {
           lastTapTime = now;
           if (!state.gyroEnabled) {
-            sendWs({ type: "mouse_button", button: "left", action: "click" });
+            pendingClickTimer = setTimeout(() => {
+              pendingClickTimer = null;
+              sendWs({ type: "mouse_button", button: "left", action: "click" });
+            }, 260);
           }
         }
       }
@@ -407,6 +462,12 @@
     let lastY = 0;
     let accum = 0;
     let visualShift = 0;
+
+    pointerResetFns.push(() => {
+      pointerId = null;
+      strip.classList.remove("is-live");
+      strip.style.setProperty("--wheel-shift", "0px");
+    });
 
     strip.addEventListener("pointerdown", (ev) => {
       pointerId = ev.pointerId;
@@ -442,6 +503,11 @@
 
   function bindMouseButton(el, buttonName) {
     let pointerId = null;
+
+    pointerResetFns.push(() => {
+      pointerId = null;
+      el.classList.remove("is-pressed");
+    });
 
     el.addEventListener("pointerdown", (ev) => {
       ev.preventDefault();
@@ -487,9 +553,10 @@
     const flushInputText = () => {
       const val = input.value;
       if (!val) return;
-      sendWs({ type: "text", text: val });
-      input.value = "";
-      syncSendDraftVisual();
+      if (sendWs({ type: "text", text: val })) {
+        input.value = "";
+        syncSendDraftVisual();
+      }
     };
 
     sendModeBtn.textContent = state.realtimeIme ? "实时" : "整句";
@@ -582,13 +649,15 @@
     $("btn-dismiss-setup").addEventListener("click", () => {
       $("setup-banner").hidden = true;
     });
-    $("btn-go-https").addEventListener("click", (ev) => {
+    $("btn-go-https").addEventListener("click", async (ev) => {
       if (state.httpsUrl) return;
       ev.preventDefault();
-      const host = window.location.hostname;
-      const tok = encodeURIComponent(state.token);
-      const hp = window.location.port || 8764;
-      window.location.href = `https://${host}:8765/?token=${tok}&hp=${hp}&up=8766`;
+      await fetchServerMeta();
+      if (state.httpsUrl) {
+        window.location.href = state.httpsUrl;
+      } else {
+        alert("未获取到电脑 HTTPS 端口配置，请确认电脑端已开启 TLS");
+      }
     });
 
     $("range-sens").addEventListener("input", (ev) => {
@@ -630,7 +699,7 @@
       let repeatTimer = null;
       let repeated = false;
 
-      const clearRepeat = () => {
+      const clearRepeat = (ev) => {
         if (delayTimer !== null) {
           clearTimeout(delayTimer);
           delayTimer = null;
@@ -638,6 +707,9 @@
         if (repeatTimer !== null) {
           clearInterval(repeatTimer);
           repeatTimer = null;
+        }
+        if (!ev || ev.type === "pointercancel" || ev.type === "pointerleave") {
+          repeated = false;
         }
       };
 
@@ -682,7 +754,7 @@
     window.addEventListener("blur", releaseHeldControls);
   }
 
-  function bootstrap() {
+  async function bootstrap() {
     loadLocalPrefs();
     state.token = resolveToken();
     const isSetupPath = window.location.pathname === "/setup";
@@ -695,10 +767,19 @@
     setupWheelStrip();
     setupImeBar();
     refreshPadVisual();
-    fetchServerMeta();
+    if (!window.isSecureContext || isSetupPath) {
+      await fetchServerMeta();
+    }
     connectWs();
 
     setInterval(() => {
+      if (!state.connected) return;
+      if (state.lastPongTs > 0 && performance.now() - state.lastPongTs > 40000) {
+        try {
+          state.ws && state.ws.close();
+        } catch (_) {}
+        return;
+      }
       sendWs({ type: "ping" });
     }, 15000);
   }
